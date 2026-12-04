@@ -1,0 +1,1 @@
+"""Discord game recruitment bot."""
