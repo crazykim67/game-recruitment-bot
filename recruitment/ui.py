@@ -241,7 +241,8 @@ class PartyView(SafeView):
                 raise DomainError("작성자만 삭제할 수 있습니다.")
             await interaction.response.send_message("모집 글과 전용 음성방을 삭제하고 예약 알림을 취소할까요? "
                                                    "방에 사람이 있으면 연결이 끊어집니다.",
-                                                   view=DeleteView(self.bot, p.id, p.owner_id), ephemeral=True)
+                                                   view=DeleteView(self.bot, p.id, p.owner_id, source=interaction),
+                                                   ephemeral=True, delete_after=60)
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         if action == "move":
@@ -272,16 +273,40 @@ class PartyView(SafeView):
 
 
 class DeleteView(SafeView):
-    def __init__(self, bot, party_id, owner_id):
+    def __init__(self, bot, party_id, owner_id, source=None):
         super().__init__(bot, timeout=60)
         self.party_id, self.owner_id = party_id, owner_id
+        self.source = source
+        self.handled = False
+
+    async def on_timeout(self):
+        await clear_source(self.source)
 
     @discord.ui.button(label="삭제 확인", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction, button):
         if interaction.user.id != self.owner_id:
             raise DomainError("작성자만 삭제할 수 있습니다.")
+        if self.handled:
+            await reply(interaction, "이미 처리 중인 요청입니다.")
+            return
+        self.handled = True
         await interaction.response.defer(ephemeral=True, thinking=True)
-        p = await self.bot.service.close(self.party_id, interaction.user.id)
-        await reply(interaction, "모집을 종료했습니다." if p.status == "closed" else
-                    "모집을 종료했습니다. 권한 또는 연결 문제로 남은 자원 삭제를 재시도하고 있습니다.")
+        await clear_source(self.source)
+        try:
+            p = await self.bot.service.close(self.party_id, interaction.user.id)
+            await reply(interaction, "모집을 종료했습니다." if p.status == "closed" else
+                        "모집을 종료했습니다. 권한 또는 연결 문제로 남은 자원 삭제를 재시도하고 있습니다.")
+        finally:
+            self.stop()
+
+    @discord.ui.button(label="취소", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction, button):
+        if interaction.user.id != self.owner_id:
+            raise DomainError("작성자만 취소할 수 있습니다.")
+        if self.handled:
+            await reply(interaction, "이미 처리 중인 요청입니다.")
+            return
+        self.handled = True
+        await interaction.response.defer()
+        await clear_source(self.source)
         self.stop()

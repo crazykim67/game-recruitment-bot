@@ -4,7 +4,16 @@ import pytest
 
 from recruitment.config import Settings
 from recruitment.domain import Party
-from recruitment.ui import GameView, PartyView, RecruitmentModal, RootView, build_card, build_dm, reply
+from recruitment.ui import (
+    DeleteView,
+    GameView,
+    PartyView,
+    RecruitmentModal,
+    RootView,
+    build_card,
+    build_dm,
+    reply,
+)
 
 
 def party():
@@ -173,3 +182,75 @@ async def test_edit_keeps_existing_long_notes_instead_of_silently_truncating():
     modal = RecruitmentModal(SimpleNamespace(), 10, p.game, p)
     assert modal.notes_input.default == p.notes
     assert modal.notes_input.max_length >= len(p.notes)
+
+
+async def test_delete_confirmation_message_has_matching_60_second_expiry():
+    sent = []
+
+    async def send(text, **kwargs):
+        sent.append(kwargs)
+
+    interaction = SimpleNamespace(user=SimpleNamespace(id=10),
+                                  response=SimpleNamespace(send_message=send))
+    bot = SimpleNamespace(service=SimpleNamespace(get_open=lambda _: party()))
+    await PartyView(bot, "a" * 32).action(interaction, "delete")
+    assert sent[0].get("delete_after") == 60
+    assert sent[0]["view"].timeout == 60
+
+
+async def test_delete_confirmation_timeout_removes_its_source_message():
+    deleted = []
+
+    async def remove():
+        deleted.append(True)
+
+    view = DeleteView(SimpleNamespace(), "p1", 10, source=SimpleNamespace(delete_original_response=remove))
+    await view.on_timeout()
+    assert deleted == [True]
+
+
+async def test_confirming_delete_closes_dialog_before_waiting_for_party_cleanup():
+    order, notices = [], []
+
+    async def remove():
+        order.append("dialog_removed")
+
+    async def close(party_id, actor_id):
+        order.append("party_closed")
+        return SimpleNamespace(status="closed")
+
+    async def defer(**kwargs):
+        order.append("ack")
+
+    async def delete(*, delay):
+        notices.append(delay)
+
+    async def send(*args, **kwargs):
+        return SimpleNamespace(delete=delete)
+
+    interaction = SimpleNamespace(user=SimpleNamespace(id=10),
+                                  response=SimpleNamespace(defer=defer, is_done=lambda: True),
+                                  followup=SimpleNamespace(send=send))
+    view = DeleteView(SimpleNamespace(service=SimpleNamespace(close=close)), "p1", 10,
+                      source=SimpleNamespace(delete_original_response=remove))
+    await view.children[0].callback(interaction)
+    assert order == ["ack", "dialog_removed", "party_closed"]
+    assert notices == [5]
+
+
+async def test_canceling_delete_removes_dialog_without_closing_party_or_sending_notice():
+    events = []
+
+    async def remove():
+        events.append("dialog_removed")
+
+    async def defer(**kwargs):
+        assert not kwargs.get("thinking", False)
+        events.append("ack")
+
+    interaction = SimpleNamespace(user=SimpleNamespace(id=10), response=SimpleNamespace(defer=defer))
+    view = DeleteView(SimpleNamespace(), "p1", 10,
+                      source=SimpleNamespace(delete_original_response=remove))
+    await view.children[1].callback(interaction)
+    assert events == ["ack", "dialog_removed"]
+    assert view.is_finished()
