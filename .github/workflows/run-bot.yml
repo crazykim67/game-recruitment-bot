@@ -1,0 +1,66 @@
+name: Game Recruitment Bot
+
+on:
+  workflow_dispatch:
+    inputs:
+      sync_commands:
+        description: 'Register or refresh Discord slash commands'
+        type: boolean
+        default: true
+  schedule:
+    - cron: '17 * * * *'
+
+permissions:
+  contents: write
+
+# A waiting scheduled run takes over when the bounded current run finishes.
+# Do not set cancel-in-progress:true: that can interrupt a state checkpoint.
+concurrency:
+  group: game-recruitment-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    if: >-
+      github.event_name == 'workflow_dispatch' || vars.ENABLE_SCHEDULE == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+      PYTHONUNBUFFERED: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - name: Download source and state references
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Check Python syntax
+        run: python -m compileall -q recruitment run_bot.py state_sync.py
+
+      - name: Restore encrypted recruitment state
+        id: restore
+        run: python state_sync.py restore
+
+      - name: Run one bounded bot session
+        id: bot
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_GUILD_ID: ${{ secrets.DISCORD_GUILD_ID }}
+          BOT_RUN_MINUTES: '330'
+          SYNC_COMMANDS: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_commands && 'true' || 'false' }}
+        run: python run_bot.py
+
+      - name: Save encrypted state even if the session failed
+        if: ${{ always() && steps.restore.outcome == 'success' && steps.bot.outcome != 'skipped' }}
+        run: python state_sync.py save
