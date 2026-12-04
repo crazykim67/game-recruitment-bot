@@ -61,18 +61,30 @@ class Service:
                 joined_at={owner_id: now},
                 text_id=text_id,
                 category_id=category_id,
+                room_number=self.store.allocate_room_number(),
             )
             await self.persist(p)  # before any Discord side effect
-            await self._finish_create(p)
+            await self._finish_create(p, now)
             return p
 
-    async def _finish_create(self, p):
+    async def _ensure_voice(self, p):
         await self.persist(p)
         if not self.api.ready:
             return
         if not p.voice_id:
-            p.voice_id = await self.api.ensure_voice(p)
+            p.voice_provisioning = True
             await self.persist(p)
+            p.voice_id = await self.api.ensure_voice(p)
+            p.card_dirty = True
+            await self.persist(p)
+        await self._rename_voice(p)
+
+    async def _finish_create(self, p, now):
+        await self.persist(p)
+        if not self.api.ready:
+            return
+        if now >= p.start_at - 1800:
+            await self._ensure_voice(p)
         if not p.message_id:
             p.message_id = await self.api.ensure_card(p)
             await self.persist(p)
@@ -85,8 +97,14 @@ class Service:
         async with self.lock:
             p = self.get_open(party_id)
             if action == "join":
+                if user_id in p.participants:
+                    raise DomainError("이미 참가하셨습니다.")
+                if user_id in p.waiting and p.capacity is not None and len(p.participants) >= p.capacity:
+                    raise DomainError("이미 대기 중입니다. 자리가 나면 순서대로 참가하게 됩니다.")
                 join(p, user_id, now)
             elif action == "wait":
+                if user_id in p.waiting:
+                    raise DomainError("이미 대기 중입니다.")
                 wait(p, user_id)
             elif action == "leave":
                 leave(p, user_id, now)
@@ -96,7 +114,7 @@ class Service:
             await self.persist(p)
             await self._refresh(p)
             moved = False
-            if action == "join" and user_id in p.participants:
+            if action == "join" and user_id in p.participants and p.voice_id:
                 try:
                     moved = await self.api.move_member(p, user_id)
                 except Exception as error:
@@ -110,12 +128,16 @@ class Service:
             edit(p, editor_id, notes, capacity, start_at, now)
             p.card_dirty = True
             await self.persist(p)
+            if p.voice_id:
+                await self._rename_voice(p)
             await self._refresh(p)
             return p
 
     async def close(self, party_id, actor_id, *, administrator=False):
         async with self.lock:
             p = self.store.get(party_id)
+            if p is None and str(party_id).isdecimal() and int(party_id) > 0:
+                p = next((item for item in self.store.active() if item.room_number == int(party_id)), None)
             if not p or p.guild_id != self.guild_id or p.status == "closed":
                 raise DomainError("이미 종료된 모집입니다.")
             if actor_id != p.owner_id and not administrator:
@@ -156,6 +178,15 @@ class Service:
         p.card_dirty = False
         await self.persist(p)
 
+    async def _rename_voice(self, p):
+        try:
+            before = p.voice_label
+            await self.api.rename_voice(p)
+            if p.voice_label != before:
+                await self.persist(p)
+        except Exception as error:
+            LOG.warning("음성방 표시 이름 정리 재시도: %s", type(error).__name__)
+
     async def _observe(self, p, now, reset=False):
         members = self.api.voice_members(p)
         if members is None:
@@ -174,6 +205,8 @@ class Service:
         now = time.time() if now is None else now
         async with self.lock:
             for p in self.store.active():
+                if not p.voice_id:
+                    continue
                 if p.status == "open" and channel_id in [p.voice_id, *p.extra_voice_ids]:
                     await self._observe(p, now)
 
@@ -209,7 +242,7 @@ class Service:
                     # take effect before the next recipient's claim is committed.
                     p = self.store.get(party_id)
                     current = now + time.monotonic() - started
-                    if not p or p.status != "open" or not self.api.ready:
+                    if not p or p.status != "open" or not p.voice_id or not self.api.ready:
                         return
                     due = reminder_time(p, stage)
                     if stage in p.completed_stages or current < due or current - due > 300:
@@ -271,17 +304,29 @@ class Service:
         if not p or not self.api.ready:
             return None
         if p.status == "creating":
-            await self._finish_create(p)
+            await self._finish_create(p, now)
+            return p if p.status == "open" else None
         if p.status == "closing":
             await self._finish_close(p)
             return None
         if p.status != "open":
             return None
+        if not p.room_number:
+            p.room_number = self.store.allocate_room_number()
+            p.card_dirty = True
+            await self.persist(p)
+        if not p.voice_id:
+            if now >= p.start_at - 1800:
+                await self._ensure_voice(p)
+            if p.card_dirty:
+                await self._refresh(p)
+            return p
         if not await self.api.voice_exists(p):
             p.status = "closing"
             await self.persist(p)
             await self._finish_close(p)
             return None
+        await self._rename_voice(p)
         await self._observe(p, now)
         if p.used and p.empty_since is not None and now - p.empty_since >= 10:
             # Re-read current members after checkpoint/network awaits.

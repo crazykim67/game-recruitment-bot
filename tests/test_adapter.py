@@ -43,6 +43,12 @@ class Transport:
             self.channels.pop(channel_id, None)
 
         channel.delete = delete
+
+        async def edit(**kwargs):
+            channel.name = kwargs["name"]
+            return channel
+
+        channel.edit = edit
         self.channels[channel_id] = channel
         return channel
 
@@ -91,6 +97,17 @@ async def test_cleanup_recovers_lost_id_and_removes_only_tagged_rooms(context):
 
 async def test_duplicate_tagged_room_with_members_prevents_auto_deletion(context):
     api, transport, p = context
+    p.extra_voice_ids = [101]
+    transport.voice(100, f"배그-{p.id}")
+    transport.voice(101, f"배그-{p.id}", [20])
+    with pytest.raises(DomainError):
+        await api.delete_voice(p)
+    assert set(transport.channels) == {100, 101}
+
+
+async def test_uncheckpointed_legacy_duplicate_with_members_is_not_deleted(context):
+    api, transport, p = context
+    p.voice_id = 0
     transport.voice(100, f"배그-{p.id}")
     transport.voice(101, f"배그-{p.id}", [20])
     with pytest.raises(DomainError):
@@ -133,3 +150,77 @@ def test_voice_member_snapshot_counts_all_reconciled_rooms(context):
     assert set(api.voice_members(p)) == {10, 20, 30}
     transport.bot.live_gateway = lambda: False
     assert api.voice_members(p) is None
+
+
+def test_room_name_is_readable_and_does_not_show_internal_id(context):
+    api, transport, p = context
+    p.room_number = 3
+    p.notes = "퇴근 후 한 판"
+    assert api.voice_name(p) == "퇴근 후 한 판"
+    assert p.id not in api.voice_name(p)
+
+
+async def test_existing_hash_named_room_is_renamed_without_changing_id(context):
+    api, transport, p = context
+    room = transport.voice(100, f"배그-{p.id}", [10])
+    await api.rename_voice(p)
+    assert room.name == "배그"
+    assert room.id == 100 and set(room.voice_states) == {10}
+
+
+async def test_user_renamed_room_is_not_overwritten(context):
+    api, transport, p = context
+    room = transport.voice(100, "우리끼리 게임방")
+    await api.rename_voice(p)
+    assert room.name == "우리끼리 게임방"
+
+
+def test_same_game_rooms_are_recovered_by_unique_room_number(context):
+    api, transport, p = context
+    p.voice_id, p.room_number = 0, 3
+    p.voice_provisioning = True
+    transport.voice(100, api.creation_voice_name(p))
+    transport.voice(101, "파티 준비 중 · bbbbbbbbbbbb")
+    assert [c.id for c in api.matching_voices(p, list(transport.channels.values()))] == [100]
+
+
+def test_recovery_recognizes_new_style_card_without_visible_identifier(context):
+    from recruitment.ui import build_card
+
+    api, transport, p = context
+    message = SimpleNamespace(author=SimpleNamespace(id=999), embeds=[build_card(p)])
+    assert api.is_our_card(message, p)
+
+
+async def test_cancelling_unprovisioned_party_never_deletes_same_named_foreign_room(context):
+    api, transport, p = context
+    p.voice_id, p.room_number, p.close_reason = 0, 2, "manual"
+    transport.voice(100, api.creation_voice_name(p), [20])
+    await api.delete_voice(p)
+    assert 100 in transport.channels
+
+
+async def test_recovery_never_matches_channel_owned_by_another_party(context):
+    from dataclasses import replace
+
+    api, transport, p = context
+    p.voice_id, p.room_number, p.voice_provisioning, p.close_reason = 0, 2, True, "manual"
+    other = replace(p, id="b" * 32, voice_id=100)
+    transport.bot.store = SimpleNamespace(active=lambda: [p, other])
+    transport.voice(100, api.creation_voice_name(p), [20])
+    await api.delete_voice(p)
+    assert 100 in transport.channels
+
+
+async def test_cache_miss_still_applies_updated_notes_name_via_rest(context):
+    api, transport, p = context
+    p.voice_label, p.notes = "이전 이름", "새 파티 이름"
+    room = transport.voice(100, "이전 이름")
+    del transport.channels[100]
+
+    async def fetch(channel_id):
+        return room
+
+    transport.fetch_channel = fetch
+    await api.rename_voice(p)
+    assert room.name == "새 파티 이름" and p.voice_label == "새 파티 이름"

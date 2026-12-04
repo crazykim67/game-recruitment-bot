@@ -1,5 +1,6 @@
 import re
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlparse
 
 import discord
 
@@ -37,16 +38,59 @@ class DiscordAdapter:
             raise DomainError("서버 연결을 다시 확인 중입니다. 잠시 후 다시 시도해 주세요.")
 
     def voice_name(self, p):
+        title = " ".join(p.notes.split()).strip()[:100]
+        if title:
+            return title
+        return " ".join(p.game.split()).strip()[:100] or "게임"
+
+    def creation_voice_name(self, p):
+        return f"파티 준비 중 · {p.id[:12]}" if p.room_number else self.legacy_voice_name(p)
+
+    def legacy_voice_name(self, p):
         game = re.sub(r"[\r\n@#]", "", p.game).strip()[:55] or "게임"
         return f"{game}-{p.id}"
 
+    async def rename_voice(self, p):
+        epoch = self.bot.gateway_epoch
+        self.assert_fresh(epoch)
+        for channel_id in [p.voice_id, *p.extra_voice_ids]:
+            channel = self.guild().get_channel(channel_id)
+            if channel is None:
+                try:
+                    channel = await self.guild().fetch_channel(channel_id)
+                    self.assert_fresh(epoch)
+                except discord.NotFound:
+                    return
+            if isinstance(channel, discord.VoiceChannel):
+                if channel.name in {self.legacy_voice_name(p), self.creation_voice_name(p), p.voice_label}:
+                    if channel.name != self.voice_name(p):
+                        await channel.edit(name=self.voice_name(p), reason="파티 이름 적용")
+                        self.assert_fresh(epoch)
+        p.voice_label = self.voice_name(p)
+
     def matching_voices(self, p, channels):
         ids = {p.voice_id, *p.extra_voice_ids} - {0}
+        names = set()
+        if not p.voice_id:
+            if p.voice_provisioning:
+                names.add(self.creation_voice_name(p))
+            if not p.room_number:  # Legacy runs attempted a room immediately.
+                names.add(self.legacy_voice_name(p))
+        store = getattr(self.bot, "store", None)
+        owned_elsewhere = {channel_id for other in store.active() if other.id != p.id
+                           for channel_id in [other.voice_id, *other.extra_voice_ids] if channel_id} if store else set()
         return [c for c in channels if isinstance(c, discord.VoiceChannel) and
-                (c.id in ids or (c.category_id == p.category_id and c.name == self.voice_name(p)))]
+                c.id not in owned_elsewhere and
+                (c.id in ids or (c.category_id == p.category_id and c.name in names))]
 
     async def voice_exists(self, p):
-        return isinstance(self.guild().get_channel(p.voice_id), discord.VoiceChannel)
+        channel = self.guild().get_channel(p.voice_id)
+        if channel is not None:
+            return isinstance(channel, discord.VoiceChannel)
+        try:
+            return isinstance(await self.guild().fetch_channel(p.voice_id), discord.VoiceChannel)
+        except discord.NotFound:
+            return False
 
     async def ensure_voice(self, p):
         epoch = self.bot.gateway_epoch
@@ -59,7 +103,8 @@ class DiscordAdapter:
         self.assert_fresh(epoch)
         matches = self.matching_voices(p, channels)
         if not matches:
-            created = await guild.create_voice_channel(self.voice_name(p), category=category,
+            creation_name = self.creation_voice_name(p)
+            created = await guild.create_voice_channel(creation_name, category=category,
                                                        reason=f"게임 모집 {p.id}")
             # The HTTP client may retry an ambiguous POST. Reconcile all tagged
             # rooms without deleting one that somebody may already have entered.
@@ -77,8 +122,13 @@ class DiscordAdapter:
         return channel
 
     def is_our_card(self, message, p):
-        return (message.author.id == self.bot.user.id and message.embeds
-                and message.embeds[0].footer.text == f"모집 ID: {p.id}")
+        if message.author.id != self.bot.user.id or not message.embeds:
+            return False
+        embed = message.embeds[0]
+        if embed.footer.text == f"모집 ID: {p.id}":
+            return True
+        url = urlparse(embed.url or "")
+        return url.hostname == "discord.com" and parse_qs(url.query).get("party") == [p.id]
 
     async def ensure_card(self, p):
         channel = self.text_channel(p)

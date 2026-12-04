@@ -9,6 +9,7 @@ from .domain import KST, DomainError, Party, parse_capacity, parse_start
 LOG = logging.getLogger(__name__)
 GAMES = ["롤", "배그", "발로란트", "로아", "기타 게임"]
 SAFE_MENTIONS = discord.AllowedMentions.none()
+PARTY_COLOR = 0xF7B267
 
 
 def safe(text):
@@ -24,33 +25,57 @@ def names(users):
 
 
 def build_card(p: Party):
-    embed = discord.Embed(title=f"📣 {safe(p.game)} 모집", color=0x5865F2,
-                          description=safe(p.notes) or "특이사항 없음")
-    embed.add_field(name="음성 채널", value=f"<#{p.voice_id}>" if p.voice_id else "준비 중", inline=True)
-    embed.add_field(name="모집자", value=f"<@{p.owner_id}>", inline=True)
-    embed.add_field(name="게임 시작", value=f"<t:{int(p.start_at)}:F> · <t:{int(p.start_at)}:R>", inline=False)
-    embed.add_field(name=f"참가자 ({len(p.participants)}/{p.capacity or '제한 없음'})",
-                    value=names(p.participants), inline=False)
-    embed.add_field(name=f"대기자 ({len(p.waiting)})", value=names(p.waiting), inline=False)
-    embed.add_field(name="안내", value="참가하면 접속 중인 음성 채널에서 이 방으로 이동합니다.\n"
-                    "시작 30분 전·시작 시각 DM 발송 · DM을 허용해 주세요.\n"
-                    "사용 후 전원이 나가면 10초 뒤 음성방과 모집 글이 삭제됩니다.", inline=False)
-    embed.set_footer(text=f"모집 ID: {p.id}")
+    embed = discord.Embed(title=f"🎮 {safe(p.game)} · 같이 놀 사람!", color=PARTY_COLOR,
+                          description=f"**{safe(p.notes)}**" if p.notes.strip() else "편하게 들어와요. 한 판 같이 놀아요!",
+                          url=f"https://discord.com/channels/{p.guild_id}/{p.voice_id or p.text_id}?party={p.id}")
+    embed.set_author(name="모여라, 게임 친구들 🎈")
+    embed.add_field(name="🗓️ 우리 약속", value=f"<t:{int(p.start_at)}:F>\n<t:{int(p.start_at)}:R>", inline=False)
+    embed.add_field(name="🧸 방장", value=f"<@{p.owner_id}>", inline=True)
+    embed.add_field(name="🍰 모이는 중", value=f"**{len(p.participants)} / {p.capacity or '제한 없음'}명**", inline=True)
+    voice = f"<#{p.voice_id}>" if p.voice_id else "시작 30분 전에 열려요!"
+    embed.add_field(name="🎧 우리 아지트", value=voice, inline=True)
+    embed.add_field(name="🐾 함께하는 친구", value=names(p.participants), inline=True)
+    embed.add_field(name="🍿 기다리는 친구", value=names(p.waiting), inline=True)
+    number = f"파티 #{p.room_number}" if p.room_number else "파티 모집"
+    embed.set_footer(text=f"{number} · 남은 시작 알림은 DM으로 알려드려요")
+    return embed
+
+
+def build_lobby():
+    embed = discord.Embed(title="오늘은 뭐 하고 놀까요? 🎈", color=PARTY_COLOR,
+                          description="같이할 친구가 필요하면 파티를 열어 봐요.\n"
+                          "게임과 약속 시간만 정하면 준비 끝!\n\n"
+                          "🎧 음성방은 **시작 30분 전**에 열려요.\n"
+                          "💌 합류한 친구에게는 **30분 전 · 시작할 때** 알려드려요.\n"
+                          "🧹 모두 돌아가면 음성방과 파티 글도 정리해요.")
+    embed.set_footer(text="파티 합류는 아래 모집 카드에서 · DM 수신을 켜 주세요")
     return embed
 
 
 def build_dm(p: Party, stage: str):
-    heading = "게임 시작 30분 전입니다!" if stage == "before" else "게임 시작 시간입니다!"
-    return (f"🎮 **{heading}**\n게임: **{safe(p.game)}**\n시작: <t:{int(p.start_at)}:F>\n"
+    heading = "30분 뒤에 우리 파티 시작해요!" if stage == "before" else "지금 파티 시작해요!"
+    title = f"\n파티: **{safe(p.notes)}**" if p.notes.strip() else ""
+    return (f"💌 **{heading}**\n게임: **{safe(p.game)}**{title}\n시작: <t:{int(p.start_at)}:F>\n"
             f"음성 채널: https://discord.com/channels/{p.guild_id}/{p.voice_id}\n"
             f"모집 글: https://discord.com/channels/{p.guild_id}/{p.text_id}/{p.message_id}")
 
 
-async def reply(interaction, text):
+async def reply(interaction, text, *, delete_after=5):
     if interaction.response.is_done():
-        await interaction.followup.send(text, ephemeral=True, allowed_mentions=SAFE_MENTIONS)
+        message = await interaction.followup.send(text, ephemeral=True, allowed_mentions=SAFE_MENTIONS, wait=True)
+        if delete_after is not None:
+            await message.delete(delay=delete_after)
     else:
-        await interaction.response.send_message(text, ephemeral=True, allowed_mentions=SAFE_MENTIONS)
+        await interaction.response.send_message(text, ephemeral=True, allowed_mentions=SAFE_MENTIONS,
+                                                delete_after=delete_after)
+
+
+async def clear_source(source):
+    if source is not None:
+        try:
+            await source.delete_original_response()
+        except discord.HTTPException:
+            pass
 
 
 def allowed_guild(bot, interaction):
@@ -85,21 +110,23 @@ class RootView(SafeView):
     def __init__(self, bot):
         super().__init__(bot, timeout=None)
 
-    @discord.ui.button(label="📝 모집 글 작성하기", style=discord.ButtonStyle.primary,
+    @discord.ui.button(label="🎈 새 파티 열기", style=discord.ButtonStyle.success,
                        custom_id="recruit:open:v1")
     async def create(self, interaction, button):
         config = self.bot.store.get_config("setup")
         if not config:
             raise DomainError("관리자가 먼저 /모집설정을 실행해 주세요.")
-        await interaction.response.send_message("모집할 게임을 선택하세요.",
-                                               view=GameView(self.bot, interaction.user.id), ephemeral=True)
+        await interaction.response.send_message("어떤 게임으로 모일까요? 🍀",
+                                               view=GameView(self.bot, interaction.user.id, source=interaction),
+                                               ephemeral=True)
 
 
 class GameView(SafeView):
-    def __init__(self, bot, user_id):
+    def __init__(self, bot, user_id, source=None):
         super().__init__(bot, timeout=120)
         self.user_id = user_id
-        menu = discord.ui.Select(placeholder="게임 선택", options=[
+        self.source = source
+        menu = discord.ui.Select(placeholder="오늘 같이 놀 게임은…", options=[
             discord.SelectOption(label=g, value="other" if g == "기타 게임" else g) for g in GAMES])
         menu.callback = self.select_game
         self.add_item(menu)
@@ -112,27 +139,31 @@ class GameView(SafeView):
 
     async def select_game(self, interaction):
         value = interaction.data["values"][0]
-        await interaction.response.send_modal(RecruitmentModal(self.bot, self.user_id, value))
+        await interaction.response.send_modal(RecruitmentModal(self.bot, self.user_id, value, source=self.source))
+
+    async def on_timeout(self):
+        await clear_source(self.source)
 
 
 class RecruitmentModal(discord.ui.Modal):
-    def __init__(self, bot, user_id, game, party=None):
-        super().__init__(title="모집 글 수정" if party else "모집 글 작성", timeout=300)
+    def __init__(self, bot, user_id, game, party=None, source=None):
+        super().__init__(title="파티 약속 바꾸기" if party else "우리 파티 만들기 🎈", timeout=300)
         self.bot, self.user_id, self.game, self.party_id = bot, user_id, game, party.id if party else None
+        self.source = source
         self.game_input = None
         if game == "other":
             self.game_input = discord.ui.TextInput(label="게임 이름", max_length=80)
             self.add_item(self.game_input)
-        self.notes_input = discord.ui.TextInput(label="특이사항", style=discord.TextStyle.paragraph,
-                                               placeholder="예: 일반이나 경쟁전 하실 분", required=False,
+        self.notes_input = discord.ui.TextInput(label="특이사항 · 앞 100자가 음성방 이름이 돼요", style=discord.TextStyle.paragraph,
+                                               placeholder="예: 퇴근하고 가볍게 한 판", required=False,
                                                max_length=500, default=party.notes if party else None)
-        self.capacity_input = discord.ui.TextInput(label="인원 (모집자 포함, 비우면 제한 없음)", required=False,
+        self.capacity_input = discord.ui.TextInput(label="함께할 인원 (나 포함, 비우면 제한 없음)", required=False,
                                                   placeholder="예: 4", max_length=2,
                                                   default=str(party.capacity) if party and party.capacity else None)
         start = datetime.fromtimestamp(party.start_at, KST) if party else datetime.now(KST) + timedelta(hours=1)
-        self.date_input = discord.ui.TextInput(label="게임 시작 날짜 (한국 시간)", placeholder="YYYY-MM-DD",
+        self.date_input = discord.ui.TextInput(label="만나는 날짜 (한국 시간)", placeholder="YYYY-MM-DD",
                                               default=start.strftime("%Y-%m-%d"), max_length=10)
-        self.time_input = discord.ui.TextInput(label="게임 시작 시각 (한국 시간, 24시간제)", placeholder="예: 21:00",
+        self.time_input = discord.ui.TextInput(label="시작 시각 (한국 시간, 24시간제)", placeholder="예: 21:00",
                                               default=start.strftime("%H:%M"), max_length=5)
         for item in (self.notes_input, self.capacity_input, self.date_input, self.time_input):
             self.add_item(item)
@@ -161,7 +192,9 @@ class RecruitmentModal(discord.ui.Modal):
                                                   notes=self.notes_input.value, capacity=capacity, start_at=start,
                                                   text_id=config["text_id"], category_id=config["category_id"], now=now)
                 self.bot.register_party(p)
-            await reply(interaction, f"모집 글을 저장했습니다. https://discord.com/channels/{p.guild_id}/{p.text_id}/{p.message_id}")
+            await clear_source(self.source)
+            await reply(interaction, f"🎉 파티 약속을 저장했어요! https://discord.com/channels/{p.guild_id}/{p.text_id}/{p.message_id}",
+                        delete_after=5)
         except Exception as error:
             await report_error(interaction, error)
 
@@ -173,12 +206,12 @@ class PartyView(SafeView):
     def __init__(self, bot, party_id):
         super().__init__(bot, timeout=None)
         self.party_id = party_id
-        definitions = [("✅ 참가", "join", discord.ButtonStyle.success, 0),
-                       ("✋ 대기", "wait", discord.ButtonStyle.primary, 0),
-                       ("❌ 취소", "leave", discord.ButtonStyle.danger, 0),
-                       ("✏️ 수정", "edit", discord.ButtonStyle.secondary, 1),
-                       ("🗑️ 삭제", "delete", discord.ButtonStyle.secondary, 1),
-                       ("🔊 음성 채널 이동", "move", discord.ButtonStyle.secondary, 1)]
+        definitions = [("🐾 파티 합류", "join", discord.ButtonStyle.success, 0),
+                       ("🍿 기다릴게요", "wait", discord.ButtonStyle.secondary, 0),
+                       ("다음에 만나요", "leave", discord.ButtonStyle.secondary, 0),
+                       ("약속 바꾸기", "edit", discord.ButtonStyle.secondary, 1),
+                       ("파티 닫기", "delete", discord.ButtonStyle.danger, 1),
+                       ("🎧 아지트로", "move", discord.ButtonStyle.primary, 1)]
         for label, action, style, row in definitions:
             button = discord.ui.Button(label=label, style=style, row=row,
                                        custom_id=f"recruit:{party_id}:{action}")
@@ -191,6 +224,13 @@ class PartyView(SafeView):
 
     async def action(self, interaction, action):
         p = self.bot.service.get_open(self.party_id)
+        if action == "join" and interaction.user.id in p.participants:
+            await reply(interaction, "이미 참가하셨습니다.")
+            return
+        full = p.capacity is not None and len(p.participants) >= p.capacity
+        if interaction.user.id in p.waiting and (action == "wait" or (action == "join" and full)):
+            await reply(interaction, "이미 대기 중입니다.")
+            return
         if action == "edit":
             if interaction.user.id != p.owner_id:
                 raise DomainError("작성자만 수정할 수 있습니다.")
@@ -207,6 +247,9 @@ class PartyView(SafeView):
         if action == "move":
             if interaction.user.id not in p.participants:
                 raise DomainError("먼저 참가 버튼으로 정식 참가해 주세요.")
+            if not p.voice_id:
+                await reply(interaction, "🎧 아지트는 시작 30분 전에 열려요. 그때 DM으로 알려드릴게요!")
+                return
             moved = await self.bot.api.move_member(p, interaction.user.id)
             await reply(interaction, "음성 채널로 이동했습니다." if moved else
                         f"음성 채널에 먼저 접속하거나 아래 링크로 들어와 주세요.\n"
@@ -218,8 +261,13 @@ class PartyView(SafeView):
         elif interaction.user.id in p.waiting:
             text = f"대기 {p.waiting.index(interaction.user.id) + 1}번으로 등록했습니다. 대기 중에는 시작 DM을 보내지 않습니다."
         else:
-            text = "참가했습니다." + (" 음성 채널로 이동했습니다." if moved else
-                    f"\n음성 채널: https://discord.com/channels/{p.guild_id}/{p.voice_id}")
+            text = "🐾 파티에 합류했어요!"
+            if moved:
+                text += " 음성방으로 이동했어요."
+            elif p.voice_id:
+                text += f"\n아지트: https://discord.com/channels/{p.guild_id}/{p.voice_id}"
+            else:
+                text += "\n아지트는 시작 30분 전에 열려요. DM으로 알려드릴게요!"
         await reply(interaction, text)
 
 

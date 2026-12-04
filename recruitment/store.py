@@ -67,6 +67,14 @@ class Store:
             row = db.execute("SELECT value FROM config WHERE key=?", (key,)).fetchone()
         return json.loads(row[0]) if row else default
 
+    def allocate_room_number(self):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT value FROM config WHERE key='room_sequence'").fetchone()
+            number = int(json.loads(row[0])) + 1 if row else 1
+            db.execute("INSERT OR REPLACE INTO config VALUES('room_sequence',?)", (json.dumps(number),))
+        return number
+
     def claim_delivery(self, party_id, stage, user_id, now):
         with self.connect() as db:
             # A crashed, remotely persisted 'claimed' row is deliberately not resent.

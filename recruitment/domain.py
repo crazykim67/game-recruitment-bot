@@ -25,6 +25,9 @@ class Party:
     text_id: int = 0
     category_id: int = 0
     voice_id: int = 0
+    room_number: int = 0
+    voice_label: str = ""
+    voice_provisioning: bool = False
     extra_voice_ids: list[int] = field(default_factory=list)
     message_id: int = 0
     status: str = "creating"

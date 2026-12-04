@@ -29,6 +29,9 @@ class FakeDiscord:
         self.voices.setdefault(key, {"party": p.id, "members": []})
         return key
 
+    async def rename_voice(self, p):
+        return
+
     async def ensure_card(self, p):
         if self.fail_create_card:
             raise OSError("temporary network error")
@@ -82,8 +85,14 @@ def context(tmp_path):
 
 
 async def create(service, start=NOW + 3600):
-    return await service.create(owner_id=10, game="배그", notes="일반", capacity=2,
-                                start_at=start, text_id=50, category_id=60, now=NOW)
+    # Existing lifecycle cases also protect already-created v1 rooms on upgrade.
+    # New scheduled-creation tests call service.create directly below.
+    p = await service.create(owner_id=10, game="배그", notes="일반", capacity=2,
+                             start_at=start, text_id=50, category_id=60, now=NOW)
+    if not p.voice_id:
+        p.voice_id = await service.api.ensure_voice(p)
+        await service.persist(p)
+    return p
 
 
 async def test_creation_adds_owner_and_restores_without_duplicate_resources(context):
@@ -246,7 +255,7 @@ async def test_creation_recovers_after_card_failure(context):
     service, store, api, _ = context
     api.fail_create_card = True
     with pytest.raises(OSError):
-        await create(service)
+        await create(service, NOW + 600)
     assert len(api.voices) == 1
     api.fail_create_card = False
     await service.tick(NOW + 5)
@@ -396,7 +405,7 @@ async def test_cancel_creation_recovers_existing_unrecorded_resources_without_cr
     service, store, api, _ = context
     api.fail_create_card = True
     with pytest.raises(OSError):
-        await create(service)
+        await create(service, NOW + 600)
     p = store.active()[0]
     p.voice_id = 0  # POST succeeded, but returned ID wasn't remotely checkpointed
     store.save(p)
@@ -440,3 +449,85 @@ async def test_time_spent_on_first_party_is_counted_for_later_party_expiry(conte
     api.send_dm = delayed
     await service.tick(NOW + 1800)
     assert api.dms == [(first.id, 10, "before")]
+
+
+async def test_repeat_join_reports_already_joined_without_writes_or_move(context):
+    service, store, api, checkpoints = context
+    p = await create(service)
+    await service.membership(p.id, 20, "join", NOW)
+    writes, moves = len(checkpoints), list(api.moves)
+    with pytest.raises(DomainError, match="이미 참가하셨습니다"):
+        await service.membership(p.id, 20, "join", NOW + 1)
+    assert len(checkpoints) == writes and api.moves == moves
+    assert store.get(p.id).participants == [10, 20]
+
+
+async def test_repeat_wait_or_full_join_reports_already_waiting(context):
+    service, store, api, checkpoints = context
+    p = await create(service)
+    await service.membership(p.id, 20, "join", NOW)
+    await service.membership(p.id, 30, "join", NOW)
+    for action in ("join", "wait"):
+        with pytest.raises(DomainError, match="이미 대기 중"):
+            await service.membership(p.id, 30, action, NOW + 1)
+    assert store.get(p.id).waiting == [30]
+
+
+async def test_room_numbers_survive_restart_and_are_reserved_before_creation(context):
+    service, store, api, checkpoints = context
+    first = await create(service)
+    restarted = Service(Store(store.path), api, service.checkpoint, guild_id=1)
+    second = await create(restarted)
+    assert first.room_number == 1
+    assert second.room_number == 2
+
+
+async def test_scheduled_room_is_created_30_minutes_before_start_then_sends_dm(context):
+    service, store, api, _ = context
+    p = await service.create(owner_id=10, game="배그", notes="퇴근 후 한 판", capacity=4,
+                             start_at=NOW + 3600, text_id=50, category_id=60, now=NOW)
+    assert p.status == "open" and p.voice_id == 0
+    assert api.voices == {} and len(api.cards) == 1
+    await service.tick(NOW + 1799)
+    assert api.voices == {} and api.dms == []
+    await service.tick(NOW + 1800)
+    assert len(api.voices) == 1 and store.get(p.id).voice_id != 0
+    assert [(u, stage) for _, u, stage in api.dms] == [(10, "before")]
+    await service.tick(NOW + 3600)
+    assert [stage for _, _, stage in api.dms] == ["before", "start"]
+
+
+async def test_short_notice_party_creates_room_immediately(context):
+    service, store, api, _ = context
+    p = await service.create(owner_id=10, game="롤", notes="내전", capacity=4,
+                             start_at=NOW + 600, text_id=50, category_id=60, now=NOW)
+    assert p.voice_id != 0 and len(api.voices) == 1
+
+
+async def test_not_yet_created_room_follows_edited_schedule(context):
+    service, store, api, _ = context
+    p = await service.create(owner_id=10, game="롤", notes="내전", capacity=4,
+                             start_at=NOW + 3600, text_id=50, category_id=60, now=NOW)
+    await service.update(p.id, 10, "늦은 내전", 4, NOW + 7200, NOW + 1)
+    await service.tick(NOW + 1800)
+    assert api.voices == {} and api.dms == []
+    await service.tick(NOW + 5400)
+    assert len(api.voices) == 1 and len(api.dms) == 1
+
+
+async def test_join_before_voice_creation_does_not_attempt_move(context):
+    service, store, api, _ = context
+    p = await service.create(owner_id=10, game="롤", notes="내전", capacity=4,
+                             start_at=NOW + 3600, text_id=50, category_id=60, now=NOW)
+    await service.membership(p.id, 20, "join", NOW + 1)
+    assert api.moves == []
+    assert store.get(p.id).participants == [10, 20]
+
+
+async def test_voluntary_waiter_can_join_if_a_seat_is_available(context):
+    service, store, api, _ = context
+    p = await create(service)
+    await service.membership(p.id, 20, "wait", NOW)
+    await service.membership(p.id, 20, "join", NOW + 1)
+    assert store.get(p.id).participants == [10, 20]
+    assert store.get(p.id).waiting == []

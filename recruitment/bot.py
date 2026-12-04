@@ -14,7 +14,7 @@ from .config import Settings
 from .domain import DomainError
 from .service import Service
 from .store import Store
-from .ui import SAFE_MENTIONS, PartyView, RootView, report_error
+from .ui import SAFE_MENTIONS, PartyView, RootView, build_lobby, reply, report_error
 
 LOG = logging.getLogger(__name__)
 
@@ -85,24 +85,30 @@ class RecruitBot(discord.Client):
                 raise DomainError("봇에 채널 보기·메시지 보내기·링크 임베드·메시지 기록 보기·"
                                   "카테고리 채널 관리·연결·멤버 이동 권한을 주세요.")
             async with self.service.lock:
+                previous = self.store.get_config("setup", {})
+                panel_id = self.store.get_config("panel_id") if previous.get("text_id") == 채널.id else None
                 self.store.set_config("setup", {"text_id": 채널.id, "category_id": 카테고리.id})
                 await self.service.persist()
-                embed = discord.Embed(title="📋 멤버 모집", color=0x5865F2,
-                                      description="아래 버튼을 눌러 모집 글을 작성하세요.\n\n"
-                                      "1️⃣ 게임을 선택합니다.\n"
-                                      "2️⃣ 특이사항·인원·게임 시작 날짜와 시각(한국 시간)을 입력합니다.\n"
-                                      "3️⃣ 참가 버튼으로 모집 전용 음성방에 모입니다.\n\n"
-                                      "정식 참가자에게 시작 30분 전·시작 시각에 DM을 보냅니다.\n"
-                                      "사용하던 방에서 전원이 나가면 방과 모집 글을 자동 삭제합니다.")
-                panel = await 채널.send(embed=embed, view=RootView(self), allowed_mentions=SAFE_MENTIONS)
+                panel = None
+                if panel_id:
+                    try:
+                        candidate = await 채널.fetch_message(panel_id)
+                        if candidate.author.id == self.user.id:
+                            panel = candidate
+                    except discord.NotFound:
+                        pass
+                if panel:
+                    await panel.edit(embed=build_lobby(), view=RootView(self), allowed_mentions=SAFE_MENTIONS)
+                else:
+                    panel = await 채널.send(embed=build_lobby(), view=RootView(self), allowed_mentions=SAFE_MENTIONS)
                 self.store.set_config("panel_id", panel.id)
                 await self.service.persist()
-            await interaction.followup.send(f"{채널.mention}에 모집 안내를 게시했습니다.", ephemeral=True)
+            await reply(interaction, f"🎈 {채널.mention}에 파티 게시판을 준비했어요!", delete_after=5)
 
         @app_commands.command(name="모집정리", description="관리자가 특정 모집을 종료하고 자원을 정리합니다.")
         @app_commands.default_permissions(manage_guild=True)
         @app_commands.guild_only()
-        @app_commands.describe(모집id="모집 카드 맨 아래에 표시된 32자리 모집 ID")
+        @app_commands.describe(모집id="카드 맨 아래의 파티 번호 또는 기존 모집 ID")
         async def cleanup(interaction: discord.Interaction, 모집id: str):
             self.require_manager(interaction)
             await interaction.response.defer(ephemeral=True, thinking=True)
@@ -135,6 +141,41 @@ class RecruitBot(discord.Client):
             return
         self.synchronized = True
         LOG.info("음성 상태 동기화 완료; 모집 버튼과 예약 작업 처리 시작")
+        await self.refresh_lobby()
+
+    async def refresh_lobby(self):
+        if self.store.get_config("ui_revision") == 3 or not self.live_gateway():
+            return
+        config = self.store.get_config("setup")
+        if not config:
+            return
+        try:
+            async with self.service.lock:
+                for p in self.store.active():
+                    if p.status == "open":
+                        p.card_dirty = True
+                        self.store.save(p)
+                channel = self.get_guild(self.settings.guild_id).get_channel(config["text_id"])
+                if not isinstance(channel, discord.TextChannel):
+                    return
+                panel = None
+                panel_id = self.store.get_config("panel_id")
+                if panel_id:
+                    try:
+                        candidate = await channel.fetch_message(panel_id)
+                        if candidate.author.id == self.user.id:
+                            panel = candidate
+                    except discord.NotFound:
+                        pass
+                if panel:
+                    await panel.edit(embed=build_lobby(), view=RootView(self), allowed_mentions=SAFE_MENTIONS)
+                else:
+                    panel = await channel.send(embed=build_lobby(), view=RootView(self), allowed_mentions=SAFE_MENTIONS)
+                    self.store.set_config("panel_id", panel.id)
+                self.store.set_config("ui_revision", 3)
+                await self.checkpoint()
+        except Exception as error:
+            LOG.warning("파티 게시판 디자인 갱신 실패: %s", type(error).__name__)
 
     async def on_ready(self):
         self.gateway_available = True
