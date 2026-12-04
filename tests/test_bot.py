@@ -5,7 +5,7 @@ import pytest
 
 from recruitment.bot import RecruitBot
 from recruitment.config import Settings
-from recruitment.domain import DomainError
+from recruitment.domain import DomainError, Party
 from recruitment.store import Store
 
 
@@ -15,6 +15,7 @@ async def test_bot_has_only_needed_intents_and_admin_setup_command(tmp_path):
     async with bot:
         await bot.setup_hook()
         assert bot.intents.guilds and bot.intents.voice_states
+        assert bot.intents.guild_messages
         assert not bot.intents.message_content and not bot.intents.members
         commands = {c.name: c for c in bot.tree.get_commands(guild=discord.Object(id=1))}
         assert "모집설정" in commands
@@ -106,3 +107,33 @@ async def test_cancelled_checkpoint_waits_for_writer_thread(tmp_path, monkeypatc
     release.set()
     await asyncio.gather(first, second, return_exceptions=True)
     assert maximum == 1
+
+
+async def test_raw_card_delete_closes_party_but_unrelated_guild_does_not(tmp_path):
+    bot = RecruitBot(Settings("test", 1, 1), Store(tmp_path / "test.sqlite3"))
+    p = Party(id="p1", guild_id=1, owner_id=10, game="롤", notes="", capacity=4,
+              start_at=1796360400, created_at=1796356800, text_id=50, message_id=17, status="open")
+    bot.store.save(p)
+
+    async def delete_resource(p):
+        return
+
+    bot.service.api = SimpleNamespace(ready=True, delete_voice=delete_resource, delete_card=delete_resource)
+    await bot.on_raw_message_delete(SimpleNamespace(guild_id=2, channel_id=50, message_id=17))
+    assert bot.store.get(p.id).status == "open"
+    await bot.on_raw_message_delete(SimpleNamespace(guild_id=1, channel_id=50, message_id=17))
+    assert bot.store.get(p.id).status == "closed"
+
+
+async def test_bulk_card_delete_ignores_unrelated_messages(tmp_path):
+    bot = RecruitBot(Settings("test", 1, 1), Store(tmp_path / "test.sqlite3"))
+    p = Party(id="p1", guild_id=1, owner_id=10, game="롤", notes="", capacity=4,
+              start_at=1796360400, created_at=1796356800, text_id=50, message_id=17, status="open")
+    bot.store.save(p)
+
+    async def delete_resource(p):
+        return
+
+    bot.service.api = SimpleNamespace(ready=True, delete_voice=delete_resource, delete_card=delete_resource)
+    await bot.on_raw_bulk_message_delete(SimpleNamespace(guild_id=1, channel_id=50, message_ids={17, 999}))
+    assert bot.store.get(p.id).status == "closed"

@@ -24,6 +24,7 @@ class RecruitBot(discord.Client):
         intents = discord.Intents.none()
         intents.guilds = True
         intents.voice_states = True
+        intents.guild_messages = True  # Deletion metadata only; Message Content stays off.
         super().__init__(intents=intents, allowed_mentions=SAFE_MENTIONS,
                          member_cache_flags=discord.MemberCacheFlags.from_intents(intents))
         self.settings, self.store = settings, store
@@ -215,6 +216,23 @@ class RecruitBot(discord.Client):
                 await self.service.voice_changed(channel_id)
             except Exception as error:
                 LOG.warning("입퇴장 상태 기록 재시도: %s", type(error).__name__)
+
+    async def on_raw_message_delete(self, payload):
+        if payload.guild_id != self.settings.guild_id:
+            return
+        try:
+            await self.service.message_deleted(payload.channel_id, payload.message_id)
+        except Exception as error:
+            LOG.warning("모집 글 삭제 반영 재시도: %s", type(error).__name__)
+
+    async def on_raw_bulk_message_delete(self, payload):
+        if payload.guild_id != self.settings.guild_id:
+            return
+        for message_id in payload.message_ids:
+            try:
+                await self.service.message_deleted(payload.channel_id, message_id)
+            except Exception as error:
+                LOG.warning("모집 글 일괄 삭제 반영 재시도: %s", type(error).__name__)
 
     async def worker(self):
         await self.wait_until_ready()

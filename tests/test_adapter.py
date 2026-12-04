@@ -19,6 +19,8 @@ class Transport:
                                    is_ready=lambda: True)
         self.bot.live_gateway = lambda: True
         self.bot.get_guild = lambda _: self
+        self.bot.get_channel = self.get_channel
+        self.bot.fetch_channel = self.fetch_channel
 
     def get_channel(self, channel_id):
         return self.channels.get(channel_id)
@@ -224,3 +226,85 @@ async def test_cache_miss_still_applies_updated_notes_name_via_rest(context):
     transport.fetch_channel = fetch
     await api.rename_voice(p)
     assert room.name == "새 파티 이름" and p.voice_label == "새 파티 이름"
+
+
+async def test_delete_dm_removes_only_a_message_authored_by_this_bot(context):
+    api, transport, p = context
+    channel = Mock(spec=discord.DMChannel)
+    sent = {501: SimpleNamespace(id=501, author=SimpleNamespace(id=999))}
+
+    async def delete():
+        del sent[501]
+
+    sent[501].delete = delete
+
+    async def fetch(message_id):
+        return sent[message_id]
+
+    channel.fetch_message = fetch
+    transport.channels[200010] = channel
+    await api.delete_dm(200010, 501)
+    assert sent == {}
+
+
+async def test_delete_dm_refuses_to_delete_the_users_message(context):
+    api, transport, p = context
+    channel = Mock(spec=discord.DMChannel)
+    sent = {501: SimpleNamespace(id=501, author=SimpleNamespace(id=10))}
+
+    async def delete():
+        del sent[501]
+
+    sent[501].delete = delete
+
+    async def fetch(message_id):
+        return sent[message_id]
+
+    channel.fetch_message = fetch
+    transport.channels[200010] = channel
+    with pytest.raises(DomainError):
+        await api.delete_dm(200010, 501)
+    assert 501 in sent
+
+
+async def test_already_absent_dm_is_treated_as_success(context):
+    api, transport, p = context
+    await api.delete_dm(999999, 501)
+
+
+async def test_dm_delete_refuses_guild_channel(context):
+    api, transport, p = context
+    transport.text()
+    with pytest.raises(DomainError):
+        await api.delete_dm(50, 501)
+
+
+async def test_card_identity_mismatch_is_not_reported_as_deletion(context):
+    api, transport, p = context
+    channel = transport.text()
+    message = transport.message(200, p.id, author_id=10)
+    p.message_id = 200
+
+    async def fetch(message_id):
+        return message
+
+    channel.fetch_message = fetch
+    with pytest.raises(DomainError):
+        await api.card_exists(p)
+
+
+async def test_refresh_of_deleted_known_card_signals_closure_instead_of_recreation(context):
+    import recruitment.service as service_module
+
+    api, transport, p = context
+    p.message_id = 200
+    channel = transport.text()
+
+    async def fetch(message_id):
+        raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"),
+                               {"code": 10008, "message": "Unknown Message"})
+
+    channel.fetch_message = fetch
+    with pytest.raises(service_module.CardDeleted):
+        await api.refresh_card(p)
+    assert p.message_id == 200 and transport.messages == {}

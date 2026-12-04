@@ -5,7 +5,7 @@ from urllib.parse import parse_qs, urlparse
 import discord
 
 from .domain import DomainError
-from .service import DeliveryBlocked, DeliveryRetry
+from .service import CardDeleted, DeliveryBlocked, DeliveryRetry
 from .ui import SAFE_MENTIONS, PartyView, build_card, build_dm
 
 
@@ -139,7 +139,7 @@ class DiscordAdapter:
                     raise DomainError("저장된 메시지는 봇이 만든 모집 글이 아닙니다.")
                 return message.id
             except discord.NotFound:
-                pass
+                raise CardDeleted() from None
         # Recover a POST whose result was lost before the checkpoint.
         after = datetime.fromtimestamp(p.created_at, timezone.utc) - timedelta(seconds=5)
         async for message in channel.history(limit=None, after=after, oldest_first=False):
@@ -159,10 +159,7 @@ class DiscordAdapter:
             if not self.is_our_card(message, p):
                 raise DomainError("수정하려는 메시지가 봇의 모집 글이 아닙니다.")
         except discord.NotFound:
-            p.message_id = 0
-            p.message_id = await self.ensure_card(p)
-            self.bot.register_party(p)
-            return
+            raise CardDeleted() from None
         await message.edit(embed=build_card(p), view=PartyView(self.bot, p.id), allowed_mentions=SAFE_MENTIONS)
         self.bot.register_party(p)
 
@@ -201,6 +198,18 @@ class DiscordAdapter:
                 except discord.NotFound:
                     pass
 
+    async def card_exists(self, p):
+        try:
+            channel = await self.guild().fetch_channel(p.text_id)
+            if not isinstance(channel, discord.TextChannel):
+                raise DomainError("기록한 모집 채널을 확인할 수 없습니다.")
+            message = await channel.fetch_message(p.message_id)
+            if not self.is_our_card(message, p):
+                raise DomainError("기록한 모집 글의 소유 정보를 확인할 수 없습니다.")
+            return True
+        except discord.NotFound:
+            return False
+
     async def move_member(self, p, user_id):
         guild = self.guild()
         member = guild.get_member(user_id)
@@ -218,10 +227,23 @@ class DiscordAdapter:
     async def send_dm(self, p, user_id, stage):
         try:
             user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
-            await user.send(build_dm(p, stage), allowed_mentions=SAFE_MENTIONS)
+            message = await user.send(build_dm(p, stage), allowed_mentions=SAFE_MENTIONS)
+            return message.channel.id, message.id
         except (discord.Forbidden, discord.NotFound):
             raise DeliveryBlocked() from None
         except discord.HTTPException as error:
             if error.status == 429:
                 raise DeliveryRetry() from None
             raise
+
+    async def delete_dm(self, channel_id, message_id):
+        try:
+            channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
+            if not isinstance(channel, discord.DMChannel):
+                raise DomainError("기록한 개인 알림 채널에서만 DM을 삭제할 수 있습니다.")
+            message = await channel.fetch_message(message_id)
+            if message.author.id != self.bot.user.id:
+                raise DomainError("봇이 직접 보낸 알림만 삭제할 수 있습니다.")
+            await message.delete()
+        except discord.NotFound:
+            pass  # The recipient or a prior attempt already removed it.

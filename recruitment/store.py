@@ -24,6 +24,7 @@ class Store:
         self.path = Path(path).resolve()
         if self.path.exists():
             validate_database(self.path)
+            self.init_dm_records()
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
@@ -36,6 +37,17 @@ class Store:
                     PRIMARY KEY(party_id, stage, user_id));
                 CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             """)
+        self.init_dm_records()
+
+    def init_dm_records(self):
+        # Additive migration: legacy v1 party/delivery records stay intact.
+        with self.connect() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS dm_messages(
+                message_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL,
+                party_id TEXT NOT NULL, user_id INTEGER NOT NULL, stage TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'sent', retry_at REAL NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0)""")
+            db.execute("CREATE INDEX IF NOT EXISTS dm_cleanup_due ON dm_messages(state,retry_at)")
 
     @contextmanager
     def connect(self):
@@ -87,8 +99,12 @@ class Store:
                              (now, party_id, stage, user_id, now - 30))
             return bool(cur.rowcount)
 
-    def finish_delivery(self, party_id, stage, user_id, status, now=0):
+    def finish_delivery(self, party_id, stage, user_id, status, now=0, *, receipt=None):
         with self.connect() as db:
+            if status == "sent" and receipt is not None:
+                channel_id, message_id = receipt
+                db.execute("INSERT OR IGNORE INTO dm_messages(message_id,channel_id,party_id,user_id,stage) "
+                           "VALUES(?,?,?,?,?)", (str(message_id), str(channel_id), party_id, user_id, stage))
             db.execute("UPDATE deliveries SET status=?,updated=? WHERE party_id=? AND stage=? AND user_id=?",
                        (status, now, party_id, stage, user_id))
 
@@ -98,10 +114,40 @@ class Store:
                              (party_id, stage, user_id)).fetchone()
         return row[0] if row else None
 
+    def queue_dm_cleanup(self, party_id):
+        with self.connect() as db:
+            db.execute("UPDATE dm_messages SET state='pending',retry_at=0 WHERE party_id=? AND state='sent'",
+                       (party_id,))
+
+    def pending_dm_cleanup(self, now, limit=10):
+        with self.connect() as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute("SELECT message_id,channel_id,party_id FROM dm_messages "
+                              "WHERE state='pending' AND retry_at<=? ORDER BY retry_at,message_id LIMIT ?",
+                              (now, limit)).fetchall()
+        return [{"message_id": int(r["message_id"]), "channel_id": int(r["channel_id"]),
+                 "party_id": r["party_id"]} for r in rows]
+
+    def finish_dm_cleanup(self, message_id):
+        with self.connect() as db:
+            db.execute("UPDATE dm_messages SET state='deleted' WHERE message_id=?", (str(message_id),))
+
+    def defer_dm_cleanup(self, message_id, now):
+        with self.connect() as db:
+            row = db.execute("SELECT attempts FROM dm_messages WHERE message_id=?", (str(message_id),)).fetchone()
+            if row:
+                delay = min(3600, 30 * 2 ** min(row[0], 7))
+                db.execute("UPDATE dm_messages SET attempts=attempts+1,retry_at=? WHERE message_id=?",
+                           (now + delay, str(message_id)))
+
     def prune(self, before):
         with self.connect() as db:
             for row in db.execute("SELECT id,data FROM parties").fetchall():
                 p = Party.from_dict(json.loads(row[1]))
                 if p.status == "closed" and p.start_at < before:
+                    if db.execute("SELECT 1 FROM dm_messages WHERE party_id=? AND state='pending' LIMIT 1",
+                                  (p.id,)).fetchone():
+                        continue
                     db.execute("DELETE FROM deliveries WHERE party_id=?", (p.id,))
+                    db.execute("DELETE FROM dm_messages WHERE party_id=?", (p.id,))
                     db.execute("DELETE FROM parties WHERE id=?", (p.id,))

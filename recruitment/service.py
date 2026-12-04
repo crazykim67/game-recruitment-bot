@@ -17,6 +17,10 @@ class DeliveryRetry(Exception):
     """Known not to have been delivered, e.g. a rejected rate-limited request."""
 
 
+class CardDeleted(Exception):
+    """Discord confirmed a known recruitment card no longer exists."""
+
+
 class Service:
     def __init__(self, store: Store, api, checkpoint, guild_id: int):
         self.store, self.api, self.checkpoint, self.guild_id = store, api, checkpoint, guild_id
@@ -35,6 +39,8 @@ class Service:
         p = self.store.get(party_id)
         if not p or p.status != "open" or p.guild_id != self.guild_id:
             raise DomainError("이미 종료되었거나 아직 준비 중인 모집입니다.")
+        if p.card_check_pending:
+            raise DomainError("모집 글을 다시 확인하고 있어요. 잠시 후 다시 눌러 주세요.")
         return p
 
     async def create(self, *, owner_id, game, notes, capacity, start_at, text_id, category_id, now=None):
@@ -65,6 +71,8 @@ class Service:
             )
             await self.persist(p)  # before any Discord side effect
             await self._finish_create(p, now)
+            if p.status in ("closing", "closed"):
+                raise DomainError("모집 글이 삭제되어 파티를 종료했습니다.")
             return p
 
     async def _ensure_voice(self, p):
@@ -113,6 +121,8 @@ class Service:
             p.card_dirty = True
             await self.persist(p)
             await self._refresh(p)
+            if p.status != "open":
+                raise DomainError("모집 글이 삭제되어 파티를 종료했습니다.")
             moved = False
             if action == "join" and user_id in p.participants and p.voice_id:
                 try:
@@ -131,6 +141,8 @@ class Service:
             if p.voice_id:
                 await self._rename_voice(p)
             await self._refresh(p)
+            if p.status != "open":
+                raise DomainError("모집 글이 삭제되어 파티를 종료했습니다.")
             return p
 
     async def close(self, party_id, actor_id, *, administrator=False):
@@ -145,7 +157,21 @@ class Service:
             p.status, p.close_reason = "closing", "manual"
             await self.persist(p)
             await self._finish_close(p)
-            return p
+        await self.cleanup_dms()
+        return p
+
+    async def message_deleted(self, channel_id, message_id):
+        async with self.lock:
+            p = next((item for item in self.store.active()
+                      if item.guild_id == self.guild_id and item.text_id == channel_id
+                      and item.message_id == message_id and (item.status in ("creating", "open")
+                      or (item.status == "closing" and item.close_reason == "empty"))), None)
+            if p is None:
+                return
+            p.status, p.close_reason = "closing", "message"
+            await self.persist(p)
+            await self._finish_close(p)
+        await self.cleanup_dms()
 
     async def _finish_close(self, p):
         # A previous checkpoint may have failed after updating only local SQLite.
@@ -162,6 +188,8 @@ class Service:
                 return
         try:
             await self.api.delete_voice(p)
+            self.store.queue_dm_cleanup(p.id)
+            await self.persist()
             await self.api.delete_card(p)
         except Exception as error:
             LOG.warning("자원 정리 재시도 예정: %s", type(error).__name__)
@@ -169,9 +197,34 @@ class Service:
         p.status, p.empty_since = "closed", None
         await self.persist(p)
 
+    async def cleanup_dms(self, now=None):
+        now = time.time() if now is None else now
+        if not self.api.ready:
+            return
+        for receipt in self.store.pending_dm_cleanup(now):
+            async with self.lock:
+                try:
+                    await self.persist()  # Persist deletion intent before the API side effect.
+                    try:
+                        await self.api.delete_dm(receipt["channel_id"], receipt["message_id"])
+                    except Exception as error:
+                        self.store.defer_dm_cleanup(receipt["message_id"], now)
+                        LOG.warning("알림 DM 삭제 재시도 예정: %s", type(error).__name__)
+                    else:
+                        self.store.finish_dm_cleanup(receipt["message_id"])
+                    await self.persist()
+                except Exception as error:
+                    LOG.warning("알림 DM 정리 상태 저장 재시도: %s", type(error).__name__)
+            await asyncio.sleep(0)
+
     async def _refresh(self, p):
         try:
             await self.api.refresh_card(p)
+        except CardDeleted:
+            p.status, p.close_reason, p.card_check_pending = "closing", "message", False
+            await self.persist(p)
+            await self._finish_close(p)
+            return
         except Exception as error:
             LOG.warning("모집 카드 갱신 재시도 예정: %s", type(error).__name__)
             return
@@ -218,12 +271,49 @@ class Service:
         now = time.time() if now is None else now
         async with self.lock:
             for p in self.store.active():
+                if p.message_id and (p.status in ("creating", "open")
+                                     or (p.status == "closing" and p.close_reason == "empty")):
+                    if not await self._verify_card(p):
+                        continue
                 if p.status == "closing" and p.close_reason == "empty":
                     if await self.api.voice_exists(p):
                         p.status, p.empty_since, p.close_reason = "open", None, ""
                         await self.persist(p)
                 if p.status == "open":
                     await self._observe(p, now, reset=True)
+
+    async def _verify_card(self, p):
+        try:
+            present = await self.api.card_exists(p)
+        except Exception as error:
+            p.card_check_pending = True
+            await self.persist(p)
+            LOG.warning("모집 글 확인 재시도 예정: %s", type(error).__name__)
+            return False
+        if present is False:
+            p.status, p.close_reason, p.card_check_pending = "closing", "message", False
+            await self.persist(p)
+            await self._finish_close(p)
+            return False
+        if p.card_check_pending:
+            p.card_check_pending = False
+            await self.persist(p)
+        return True
+
+    async def _send_claimed_dm(self, p, user_id, stage, current):
+        receipt = None
+        try:
+            receipt = await self.api.send_dm(p, user_id, stage)
+            status = "sent"
+        except DeliveryBlocked:
+            status = "blocked"
+        except DeliveryRetry:
+            status = "retry"
+        except Exception as error:
+            status = "uncertain"
+            LOG.warning("DM 전달 결과 불확실: %s", type(error).__name__)
+        self.store.finish_delivery(p.id, stage, user_id, status, current, receipt=receipt)
+        await self.persist()
 
     async def _reminders(self, party_id, now):
         started = time.monotonic()
@@ -256,18 +346,12 @@ class Service:
                     except Exception:
                         self.store.finish_delivery(p.id, stage, user_id, "retry", current)
                         raise
+                    delivery = asyncio.create_task(self._send_claimed_dm(p, user_id, stage, current))
                     try:
-                        await self.api.send_dm(p, user_id, stage)
-                        status = "sent"
-                    except DeliveryBlocked:
-                        status = "blocked"
-                    except DeliveryRetry:
-                        status = "retry"
-                    except Exception as error:
-                        status = "uncertain"
-                        LOG.warning("DM 전달 결과 불확실: %s", type(error).__name__)
-                    self.store.finish_delivery(p.id, stage, user_id, status, current)
-                    await self.persist()
+                        await asyncio.shield(delivery)
+                    except asyncio.CancelledError:
+                        await delivery  # Preserve an accepted send's IDs before shutdown releases the lock.
+                        raise
                 await asyncio.sleep(0)
             async with self.lock:
                 p = self.store.get(party_id)
@@ -297,12 +381,21 @@ class Service:
                         await self._reminders(p.id, now + time.monotonic() - started)
                 except Exception as error:
                     LOG.warning("모집 작업 재시도 예정: %s", type(error).__name__)
+            await self.cleanup_dms(now)
             self.store.prune(now - 7 * 86400)
 
     async def _process_party(self, party_id, now):
         p = self.store.get(party_id)
         if not p or not self.api.ready:
             return None
+        if p.card_check_pending:
+            if not await self._verify_card(p):
+                return None
+            if p.status == "closing" and p.close_reason == "empty" and await self.api.voice_exists(p):
+                p.status, p.close_reason, p.empty_since = "open", "", None
+                await self.persist(p)
+            if p.status == "open":
+                await self._observe(p, now, reset=True)
         if p.status == "creating":
             await self._finish_create(p, now)
             return p if p.status == "open" else None

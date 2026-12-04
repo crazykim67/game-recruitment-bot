@@ -36,6 +36,7 @@ class Party:
     empty_since: float | None = None
     completed_stages: list[str] = field(default_factory=list)
     card_dirty: bool = False
+    card_check_pending: bool = False
 
     def to_dict(self):
         return asdict(self)

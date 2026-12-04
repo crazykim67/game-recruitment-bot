@@ -22,6 +22,9 @@ class FakeDiscord:
         self.fail_refresh = False
         self.fail_create_card = False
         self.moves = []
+        self.dm_messages = {}
+        self.fail_dm_delete = False
+        self.fail_card_check = False
 
     async def ensure_voice(self, p):
         existing = next((k for k, v in self.voices.items() if v["party"] == p.id), None)
@@ -62,10 +65,26 @@ class FakeDiscord:
             raise OSError("temporary network error")
         self.cards.pop(p.message_id, None)
 
+    async def card_exists(self, p):
+        if self.fail_card_check:
+            raise OSError("temporary card check failure")
+        return p.message_id in self.cards
+
     async def send_dm(self, p, user_id, stage):
         if failure := self.fail_dm.get(user_id):
             raise failure
         self.dms.append((p.id, user_id, stage))
+        message_id = 500 + len(self.dms)
+        channel_id = 200000 + user_id
+        self.dm_messages[message_id] = (channel_id, p.id, user_id, stage)
+        return channel_id, message_id
+
+    async def delete_dm(self, channel_id, message_id):
+        if self.fail_dm_delete:
+            raise OSError("temporary DM delete error")
+        if message_id in self.dm_messages:
+            assert self.dm_messages[message_id][0] == channel_id
+            del self.dm_messages[message_id]
 
     async def move_member(self, p, user_id):
         self.moves.append(user_id)
@@ -531,3 +550,163 @@ async def test_voluntary_waiter_can_join_if_a_seat_is_available(context):
     await service.membership(p.id, 20, "join", NOW + 1)
     assert store.get(p.id).participants == [10, 20]
     assert store.get(p.id).waiting == []
+
+
+async def test_close_removes_both_sent_dm_notices(context):
+    service, store, api, _ = context
+    p = await create(service)
+    await service.tick(NOW + 1800)
+    await service.tick(NOW + 3600)
+    assert len(api.dm_messages) == 2
+    await service.close(p.id, 10)
+    assert api.dm_messages == {}
+    assert store.get(p.id).status == "closed"
+
+
+async def test_empty_voice_cleanup_removes_sent_dm(context):
+    service, store, api, _ = context
+    p = await create(service)
+    await service.tick(NOW + 1800)
+    api.voices[p.voice_id]["members"] = [10]
+    await service.voice_changed(p.voice_id, NOW + 1801)
+    api.voices[p.voice_id]["members"] = []
+    await service.voice_changed(p.voice_id, NOW + 1802)
+    await service.tick(NOW + 1812)
+    assert store.get(p.id).status == "closed"
+    assert api.dm_messages == {}
+
+
+async def test_dm_cleanup_does_not_remove_another_partys_messages(context):
+    service, store, api, _ = context
+    first = await create(service)
+    second = await create(service)
+    await service.tick(NOW + 1800)
+    await service.close(first.id, 10)
+    assert len(api.dm_messages) == 1
+    assert next(iter(api.dm_messages.values()))[1] == second.id
+
+
+async def test_dm_deletion_failure_survives_restart_and_retries_after_closed(context):
+    service, store, api, _ = context
+    p = await create(service)
+    await service.tick(NOW + 1800)
+    api.fail_dm_delete = True
+    await service.close(p.id, 10)
+    assert store.get(p.id).status == "closed" and len(api.dm_messages) == 1
+    restarted = Service(Store(store.path), api, service.checkpoint, guild_id=1)
+    api.fail_dm_delete = False
+    await restarted.tick(9999999999)
+    assert api.dm_messages == {}
+
+
+async def test_partially_deleted_party_still_cleans_dms_when_voice_is_gone(context):
+    service, store, api, _ = context
+    p = await create(service)
+    await service.tick(NOW + 1800)
+    api.fail_card_delete = True
+    await service.close(p.id, 10)
+    assert store.get(p.id).status == "closing"
+    assert api.voices == {} and api.dm_messages == {}
+
+
+async def test_former_participant_dm_is_also_removed_on_party_close(context):
+    service, store, api, _ = context
+    p = await create(service)
+    await service.membership(p.id, 20, "join", NOW)
+    await service.tick(NOW + 1800)
+    await service.membership(p.id, 20, "leave", NOW + 1801)
+    assert len(api.dm_messages) == 2
+    await service.close(p.id, 10)
+    assert api.dm_messages == {}
+
+
+async def test_external_card_delete_closes_room_and_cleans_dms(context):
+    service, store, api, _ = context
+    p = await create(service)
+    await service.tick(NOW + 1800)
+    del api.cards[p.message_id]
+    await service.message_deleted(p.text_id, p.message_id)
+    assert store.get(p.id).status == "closed"
+    assert api.dm_messages == {} and api.voices == {}
+
+
+async def test_unrelated_message_delete_does_not_close_party(context):
+    service, store, api, _ = context
+    p = await create(service)
+    await service.message_deleted(p.text_id, 99999)
+    assert store.get(p.id).status == "open"
+
+
+async def test_deleted_card_during_downtime_is_detected_after_resync(context):
+    service, store, api, _ = context
+    p = await create(service)
+    await service.tick(NOW + 1800)
+    del api.cards[p.message_id]
+    await service.resynchronize(NOW + 1801)
+    await service.tick(NOW + 1802)
+    assert store.get(p.id).status == "closed"
+    assert api.dm_messages == {}
+
+
+async def test_cancelled_empty_room_cleanup_keeps_its_dm_notices(context):
+    service, store, api, _ = context
+    p = await create(service)
+    await service.tick(NOW + 1800)
+    api.voices[p.voice_id]["members"] = [10]
+    await service.voice_changed(p.voice_id, NOW + 1801)
+    api.voices[p.voice_id]["members"] = []
+    await service.voice_changed(p.voice_id, NOW + 1802)
+    api.voices[p.voice_id]["members"] = [10]
+    await service.tick(NOW + 1815)
+    assert store.get(p.id).status == "open" and len(api.dm_messages) == 1
+
+
+async def test_transient_reconnect_card_check_is_retried_before_more_dm(context):
+    service, store, api, _ = context
+    p = await create(service)
+    await service.tick(NOW + 1800)
+    del api.cards[p.message_id]
+    api.fail_card_check = True
+    await service.resynchronize(NOW + 1801)
+    api.fail_card_check = False
+    await service.tick(NOW + 1802)
+    assert store.get(p.id).status == "closed" and api.dm_messages == {}
+
+
+@pytest.mark.parametrize("phase", ["creating", "closing"])
+async def test_reconnect_does_not_reopen_deleted_cards_from_intermediate_states(context, phase):
+    service, store, api, _ = context
+    p = await create(service)
+    await service.tick(NOW + 1800)
+    p = store.get(p.id)
+    p.status, p.close_reason = phase, "empty" if phase == "closing" else ""
+    store.save(p)
+    api.voices[p.voice_id]["members"] = [10]
+    del api.cards[p.message_id]
+    await service.resynchronize(NOW + 1801)
+    await service.tick(NOW + 1802)
+    assert store.get(p.id).status == "closed" and api.dm_messages == {}
+
+
+async def test_orderly_shutdown_drains_an_accepted_dm_and_records_receipt(context):
+    service, store, api, _ = context
+    p = await create(service)
+    accepted, release = asyncio.Event(), asyncio.Event()
+    original = api.send_dm
+
+    async def delayed_result(*args):
+        receipt = await original(*args)
+        accepted.set()
+        await release.wait()
+        return receipt
+
+    api.send_dm = delayed_result
+    task = asyncio.create_task(service.tick(NOW + 1800))
+    await accepted.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(task, return_exceptions=True)
+    restarted = Service(Store(store.path), api, service.checkpoint, guild_id=1)
+    await restarted.close(p.id, 10)
+    assert api.dm_messages == {}

@@ -92,3 +92,44 @@ def test_unrelated_cancel_does_not_promote_voluntary_waiters():
     leave(p, 999, NOW)
     assert p.participants == [10]
     assert p.waiting == [20]
+
+
+def test_legacy_store_gets_dm_table_without_losing_delivery_history(tmp_path):
+    path = tmp_path / "old.sqlite3"
+    store = Store(path)
+    store.save(party())
+    store.claim_delivery("p1", "before", 10, NOW)
+    store.finish_delivery("p1", "before", 10, "sent")
+    with store.connect() as db:
+        db.execute("DROP TABLE IF EXISTS dm_messages")
+    migrated = Store(path)
+    assert migrated.get("p1") is not None
+    assert migrated.delivery_status("p1", "before", 10) == "sent"
+    with migrated.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM dm_messages").fetchone()[0] == 0
+
+
+def test_sent_dm_receipt_and_pending_cleanup_survive_restart(tmp_path):
+    path = tmp_path / "state.sqlite3"
+    store = Store(path)
+    store.save(party())
+    store.claim_delivery("p1", "before", 10, NOW)
+    store.finish_delivery("p1", "before", 10, "sent", NOW, receipt=(1234, 5678))
+    store.queue_dm_cleanup("p1")
+    reopened = Store(path)
+    rows = reopened.pending_dm_cleanup(NOW)
+    assert len(rows) == 1
+    assert (rows[0]["channel_id"], rows[0]["message_id"]) == (1234, 5678)
+
+
+def test_pruning_keeps_closed_party_while_dm_deletion_is_pending(tmp_path):
+    store = Store(tmp_path / "state.sqlite3")
+    p = party()
+    p.status = "closed"
+    store.save(p)
+    store.claim_delivery(p.id, "before", 10, NOW)
+    store.finish_delivery(p.id, "before", 10, "sent", NOW, receipt=(1234, 5678))
+    store.queue_dm_cleanup(p.id)
+    store.prune(NOW + 999999)
+    assert store.get(p.id) is not None
+    assert len(store.pending_dm_cleanup(NOW)) == 1
