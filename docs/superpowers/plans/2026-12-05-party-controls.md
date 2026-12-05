@@ -39,7 +39,7 @@
 - [x] RED: final-name POST, same-name foreign room safety, legacy recovery, exact audit recovery, no-evidence retry refusal and shutdown ID persistence.
 - [x] GREEN: durable named creation, final-name request, exact evidence-based recovery.
 - [x] Run lint and full test suite, review diff independently, fix material findings.
-- [ ] Commit explicit source/test/docs paths, push authorized main update, restart workflow, verify CI and live state.
+- [x] Commit explicit source/test/docs paths, push authorized main update, restart workflow, verify CI and live state.
 
 ## Execution ledger
 
@@ -50,3 +50,4 @@
 - RED/GREEN: exact final-name POST, foreign-room exclusion, audit recovery, no evidence refusal, accepted-create checkpoint drain and already-deleted audit target verified.
 - RED: unlimited text regression reproduced; display corrected. Bump UI revision so existing cards also update once.
 - Independent review identified two material cases; both reproduced RED then fixed: known-not-sent preflight intents reset after disconnect/checkpoint failure; presentation refresh happens before voice operations so persistent voice API errors cannot leave stale timestamps. A deleted card discovered during refresh never creates a new voice room.
+- Final validation: 143 tests passed, lint/diff checks passed, GitHub CI run 47489673705 succeeded. Bot run 47489689929 started the verified code. Live encrypted state reports UI revision 4, zero dirty open cards, one started card updated and zero started cards pending.
