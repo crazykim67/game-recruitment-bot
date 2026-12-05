@@ -28,6 +28,8 @@ class Party:
     room_number: int = 0
     voice_label: str = ""
     voice_provisioning: bool = False
+    voice_creation_name: str = ""
+    voice_create_started: float = 0
     extra_voice_ids: list[int] = field(default_factory=list)
     message_id: int = 0
     status: str = "creating"
@@ -37,6 +39,7 @@ class Party:
     completed_stages: list[str] = field(default_factory=list)
     card_dirty: bool = False
     card_check_pending: bool = False
+    card_time_started: bool = False
 
     def to_dict(self):
         return asdict(self)
@@ -46,6 +49,10 @@ class Party:
         data = dict(data)
         data["joined_at"] = {int(k): v for k, v in data.get("joined_at", {}).items()}
         return cls(**data)
+
+
+def voice_title(p: Party):
+    return " ".join(p.notes.split())[:100] or " ".join(p.game.split())[:100] or "게임"
 
 
 def parse_start(day: str, clock: str, now: float) -> float:

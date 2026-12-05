@@ -5,7 +5,7 @@ from urllib.parse import parse_qs, urlparse
 
 import discord
 
-from .domain import DomainError
+from .domain import DomainError, voice_title
 from .service import CardDeleted, DeliveryBlocked, DeliveryRetry
 from .ui import SAFE_MENTIONS, PartyView, build_card, build_dm
 
@@ -42,10 +42,7 @@ class DiscordAdapter:
             raise DomainError("서버 연결을 다시 확인 중입니다. 잠시 후 다시 시도해 주세요.")
 
     def voice_name(self, p):
-        title = " ".join(p.notes.split()).strip()[:100]
-        if title:
-            return title
-        return " ".join(p.game.split()).strip()[:100] or "게임"
+        return voice_title(p)
 
     def creation_voice_name(self, p):
         return f"파티 준비 중 · {p.id[:12]}" if p.room_number else self.legacy_voice_name(p)
@@ -66,7 +63,8 @@ class DiscordAdapter:
                 except discord.NotFound:
                     return
             if isinstance(channel, discord.VoiceChannel):
-                if channel.name in {self.legacy_voice_name(p), self.creation_voice_name(p), p.voice_label}:
+                if channel.name in {self.legacy_voice_name(p), self.creation_voice_name(p),
+                                     p.voice_creation_name, p.voice_label}:
                     if channel.name != self.voice_name(p):
                         await channel.edit(name=self.voice_name(p), reason="파티 이름 적용")
                         self.assert_fresh(epoch)
@@ -75,7 +73,7 @@ class DiscordAdapter:
     def matching_voices(self, p, channels):
         ids = {p.voice_id, *p.extra_voice_ids} - {0}
         names = set()
-        if not p.voice_id:
+        if not p.voice_id and not p.voice_creation_name:
             if p.voice_provisioning:
                 names.add(self.creation_voice_name(p))
             if not p.room_number:  # Legacy runs attempted a room immediately.
@@ -113,20 +111,59 @@ class DiscordAdapter:
                 self._logged_channel_fallback = True
             return channels
 
-    async def ensure_voice(self, p):
+    async def recover_named_voices(self, p, channels, *, closing=False):
+        # Final names are not unique ownership evidence. Only the bot's exact
+        # audit reason/target can recover an accepted create with a lost result.
+        after = datetime.fromtimestamp(p.voice_create_started, timezone.utc) - timedelta(seconds=5)
+        ids = set()
+        try:
+            async for entry in self.guild().audit_logs(limit=None, after=after,
+                                                       action=discord.AuditLogAction.channel_create,
+                                                       user=discord.Object(id=self.bot.user.id)):
+                if (entry.reason == f"게임 모집 {p.id}" and entry.user is not None
+                        and entry.user.id == self.bot.user.id and entry.target is not None):
+                    ids.add(entry.target.id)
+        except discord.Forbidden:
+            raise DomainError("음성방 생성 결과를 확인할 수 없습니다. 봇의 감사 로그 보기 권한을 허용하면 "
+                              "기존 방을 확인해 복구합니다. 같은 이름의 다른 방은 건드리지 않습니다.") from None
+        store = getattr(self.bot, "store", None)
+        elsewhere = {channel_id for other in store.active() if other.id != p.id
+                     for channel_id in [other.voice_id, *other.extra_voice_ids] if channel_id} if store else set()
+        matches = [c for c in channels if isinstance(c, discord.VoiceChannel)
+                   and c.id in ids and c.id not in elsewhere]
+        if not matches and not (closing and ids):
+            raise DomainError("이전 음성방 생성 결과를 확인 중입니다. 중복 방을 만들지 않고 다시 확인합니다.")
+        return matches
+
+    async def ensure_voice(self, p, *, before_create=None):
         epoch = self.bot.gateway_epoch
         self.assert_fresh(epoch)
         guild = self.guild()
-        category = guild.get_channel(p.category_id)
-        if not isinstance(category, discord.CategoryChannel):
-            raise DomainError("음성방 카테고리가 없습니다. 관리자가 /모집설정을 다시 실행해야 합니다.")
         channels = await self.fetch_voice_channels()
         self.assert_fresh(epoch)
         matches = self.matching_voices(p, channels)
+        if not matches and p.voice_creation_name and p.voice_create_started:
+            matches = await self.recover_named_voices(p, channels)
+            self.assert_fresh(epoch)
         if not matches:
-            creation_name = self.creation_voice_name(p)
+            category = guild.get_channel(p.category_id)
+            if not isinstance(category, discord.CategoryChannel):
+                raise DomainError("음성방 카테고리가 없습니다. 관리자가 /모집설정을 다시 실행해야 합니다.")
+            creation_name = p.voice_creation_name or self.creation_voice_name(p)
+            if p.voice_creation_name and before_create is not None:
+                try:
+                    await before_create()
+                    self.assert_fresh(epoch)
+                except Exception:
+                    # No HTTP create has been invoked yet. A disconnect or a
+                    # failed checkpoint must not leave a fictitious POST intent.
+                    p.voice_create_started = 0
+                    await before_create(False)
+                    raise
             created = await guild.create_voice_channel(creation_name, category=category,
                                                        reason=f"게임 모집 {p.id}")
+            if p.voice_creation_name:
+                return created.id
             # The HTTP client may retry an ambiguous POST. Reconcile all tagged
             # rooms without deleting one that somebody may already have entered.
             channels = await self.fetch_voice_channels()
@@ -190,6 +227,9 @@ class DiscordAdapter:
         channels = await self.fetch_voice_channels()
         self.assert_fresh(epoch)
         matches = self.matching_voices(p, channels)
+        if not p.voice_id and p.voice_creation_name and p.voice_create_started:
+            matches = await self.recover_named_voices(p, channels, closing=True)
+            self.assert_fresh(epoch)
         for channel in matches:
             self.assert_fresh(epoch)
             if p.close_reason == "empty" and any(c.voice_states for c in matches):

@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import discord
 import pytest
@@ -137,3 +138,27 @@ async def test_bulk_card_delete_ignores_unrelated_messages(tmp_path):
     bot.service.api = SimpleNamespace(ready=True, delete_voice=delete_resource, delete_card=delete_resource)
     await bot.on_raw_bulk_message_delete(SimpleNamespace(guild_id=1, channel_id=50, message_ids={17, 999}))
     assert bot.store.get(p.id).status == "closed"
+
+
+async def test_presentation_upgrade_marks_existing_cards_for_one_refresh(tmp_path, monkeypatch):
+    bot = RecruitBot(Settings("test", 1, 1), Store(tmp_path / "test.sqlite3"))
+    p = Party(id="p1", guild_id=1, owner_id=10, game="롤", notes="", capacity=None,
+              start_at=1796360400, created_at=1796356800, text_id=50, message_id=17, status="open")
+    bot.store.save(p)
+    bot.store.set_config("setup", {"text_id": 50, "category_id": 60})
+    bot.store.set_config("ui_revision", 3)
+    channel = Mock(spec=discord.TextChannel)
+
+    async def send(**kwargs):
+        return SimpleNamespace(id=18)
+
+    async def checkpoint():
+        pass
+
+    channel.send = send
+    monkeypatch.setattr(bot, "live_gateway", lambda: True)
+    monkeypatch.setattr(bot, "get_guild", lambda _: SimpleNamespace(get_channel=lambda _: channel))
+    monkeypatch.setattr(bot, "checkpoint", checkpoint)
+    await bot.refresh_lobby()
+    assert bot.store.get(p.id).card_dirty
+    assert bot.store.get_config("ui_revision") == 4

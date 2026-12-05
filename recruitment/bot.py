@@ -145,7 +145,7 @@ class RecruitBot(discord.Client):
         await self.refresh_lobby()
 
     async def refresh_lobby(self):
-        if self.store.get_config("ui_revision") == 3 or not self.live_gateway():
+        if self.store.get_config("ui_revision") == 4 or not self.live_gateway():
             return
         config = self.store.get_config("setup")
         if not config:
@@ -173,7 +173,7 @@ class RecruitBot(discord.Client):
                 else:
                     panel = await channel.send(embed=build_lobby(), view=RootView(self), allowed_mentions=SAFE_MENTIONS)
                     self.store.set_config("panel_id", panel.id)
-                self.store.set_config("ui_revision", 3)
+                self.store.set_config("ui_revision", 4)
                 await self.checkpoint()
         except Exception as error:
             LOG.warning("파티 게시판 디자인 갱신 실패: %s", type(error).__name__)

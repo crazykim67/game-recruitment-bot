@@ -26,8 +26,10 @@ class FakeDiscord:
         self.fail_dm_delete = False
         self.fail_card_check = False
 
-    async def ensure_voice(self, p):
+    async def ensure_voice(self, p, *, before_create=None):
         existing = next((k for k, v in self.voices.items() if v["party"] == p.id), None)
+        if not existing and before_create is not None:
+            await before_create()
         key = existing or 100 + len(self.voices)
         self.voices.setdefault(key, {"party": p.id, "members": []})
         return key
@@ -514,6 +516,110 @@ async def test_scheduled_room_is_created_30_minutes_before_start_then_sends_dm(c
     assert [(u, stage) for _, u, stage in api.dms] == [(10, "before")]
     await service.tick(NOW + 3600)
     assert [stage for _, _, stage in api.dms] == ["before", "start"]
+
+
+async def test_idle_card_refreshes_at_start_once_and_schedule_edit_reenables_countdown(context):
+    service, store, api, _ = context
+    p = await create(service)
+    refreshed = []
+    refresh = api.refresh_card
+
+    async def track(p):
+        refreshed.append(p.id)
+        await refresh(p)
+
+    api.refresh_card = track
+    await service.tick(NOW + 3599)
+    assert refreshed == []
+    await service.tick(NOW + 3600)
+    assert refreshed == [p.id] and store.get(p.id).card_time_started
+    await service.tick(NOW + 3601)
+    assert refreshed == [p.id]
+    await service.update(p.id, 10, "later", 2, NOW + 7200, NOW + 3602)
+    assert not store.get(p.id).card_time_started
+    await service.tick(NOW + 7200)
+    assert len(refreshed) == 3 and store.get(p.id).card_time_started
+
+
+async def test_failed_start_time_card_refresh_is_retried(context):
+    service, store, api, _ = context
+    p = await create(service)
+    api.fail_refresh = True
+    await service.tick(NOW + 3600)
+    assert not store.get(p.id).card_time_started
+    api.fail_refresh = False
+    await service.tick(NOW + 3605)
+    assert store.get(p.id).card_time_started
+
+
+@pytest.mark.parametrize("has_voice", [False, True])
+async def test_start_time_card_refresh_is_independent_of_voice_creation_failure(context, has_voice):
+    service, store, api, _ = context
+    p = await service.create(owner_id=10, game="롤", notes="", capacity=4,
+                             start_at=NOW + 3600, text_id=50, category_id=60, now=NOW)
+    if has_voice:
+        p.voice_id = await api.ensure_voice(p)
+        await service.persist(p)
+    refreshed = []
+    refresh = api.refresh_card
+
+    async def track(p):
+        refreshed.append(p.id)
+        await refresh(p)
+
+    async def fail_voice(p, **kwargs):
+        raise DomainError("voice result pending")
+
+    api.refresh_card, api.ensure_voice = track, fail_voice
+    api.voice_exists = fail_voice
+    await service.tick(NOW + 3600)
+    assert refreshed == [p.id]
+    assert store.get(p.id).card_time_started
+
+
+async def test_deleted_card_discovered_at_start_never_provisions_a_new_voice_room(context):
+    from recruitment.service import CardDeleted
+
+    service, store, api, _ = context
+    p = await service.create(owner_id=10, game="롤", notes="", capacity=4,
+                             start_at=NOW + 3600, text_id=50, category_id=60, now=NOW)
+    calls = []
+
+    async def deleted(p):
+        raise CardDeleted()
+
+    async def voice(p, **kwargs):
+        calls.append(p.id)
+        return 100
+
+    api.refresh_card, api.ensure_voice = deleted, voice
+    await service.tick(NOW + 3600)
+    assert calls == []
+    assert store.get(p.id).status == "closed"
+
+
+async def test_shutdown_drains_accepted_named_voice_id_checkpoint(context):
+    service, store, api, _ = context
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def create_voice(p, *, before_create=None):
+        assert p.voice_creation_name == "처음부터 이 이름"
+        await before_create()
+        assert store.get(p.id).voice_create_started > 0
+        entered.set()
+        await release.wait()
+        return 123
+
+    api.ensure_voice = create_voice
+    task = asyncio.create_task(service.create(owner_id=10, game="롤", notes="처음부터 이 이름", capacity=4,
+                                              start_at=NOW + 600, text_id=50, category_id=60, now=NOW))
+    await asyncio.wait_for(entered.wait(), 1)
+    task.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert store.active()[0].voice_id == 123
 
 
 async def test_short_notice_party_creates_room_immediately(context):

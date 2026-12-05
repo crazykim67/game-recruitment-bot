@@ -369,3 +369,124 @@ async def test_unknown_channel_fallback_still_refuses_cleanup_after_disconnect(c
     with pytest.raises(DomainError):
         await api.delete_voice(p)
     assert deleted == []
+
+
+async def test_new_voice_post_uses_final_name_and_never_adopts_same_named_user_room(context):
+    api, transport, p = context
+    p.voice_id, p.room_number, p.voice_provisioning = 0, 10, True
+    p.voice_creation_name = "함께 놀아요"
+    p.notes = p.voice_creation_name
+    p.voice_create_started = 0
+    category = Mock(spec=discord.CategoryChannel)
+    transport.channels[60] = category
+    transport.voice(101, p.voice_creation_name)
+    events = []
+
+    async def checkpoint(attempted=True):
+        p.voice_create_started = 123 if attempted else 0
+        events.append("checkpoint")
+
+    async def create(name, **kwargs):
+        assert events == ["checkpoint"]
+        events.append(name)
+        return transport.voice(100, name)
+
+    transport.create_voice_channel = create
+    assert await api.ensure_voice(p, before_create=checkpoint) == 100
+    assert events == ["checkpoint", p.voice_creation_name]
+    assert transport.channels[101].name == p.voice_creation_name
+
+
+async def test_uncertain_named_create_recovers_only_exact_bot_audit_evidence(context):
+    api, transport, p = context
+    p.voice_id, p.room_number, p.voice_provisioning = 0, 10, True
+    p.voice_creation_name, p.voice_create_started = "같은 이름", 1796356800
+    transport.channels[60] = Mock(spec=discord.CategoryChannel)
+    for channel_id in (100, 101, 102):
+        transport.voice(channel_id, p.voice_creation_name)
+
+    async def audit_logs(**kwargs):
+        assert kwargs["action"] == discord.AuditLogAction.channel_create
+        for channel_id, user_id, reason in [(101, 10, f"게임 모집 {p.id}"),
+                                             (102, 999, "게임 모집 other"),
+                                             (100, 999, f"게임 모집 {p.id}")]:
+            yield SimpleNamespace(target=SimpleNamespace(id=channel_id), user=SimpleNamespace(id=user_id),
+                                  reason=reason)
+
+    transport.audit_logs = audit_logs
+    assert await api.ensure_voice(p) == 100
+    p.close_reason = "manual"
+    await api.delete_voice(p)
+    assert set(transport.channels) == {60, 101, 102}
+
+
+async def test_uncertain_named_create_without_evidence_does_not_duplicate_or_delete_foreign_room(context):
+    api, transport, p = context
+    p.voice_id, p.room_number, p.voice_provisioning = 0, 10, True
+    p.voice_creation_name, p.voice_create_started = "같은 이름", 1796356800
+    transport.channels[60] = Mock(spec=discord.CategoryChannel)
+    transport.voice(101, p.voice_creation_name)
+
+    async def audit_logs(**kwargs):
+        raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions")
+        yield
+
+    transport.audit_logs = audit_logs
+    with pytest.raises(DomainError):
+        await api.ensure_voice(p)
+    with pytest.raises(DomainError):
+        await api.delete_voice(p)
+    assert set(transport.channels) == {60, 101}
+
+
+async def test_named_create_rejection_keeps_intent_because_library_may_have_retried_an_accepted_post(context):
+    api, transport, p = context
+    p.voice_id, p.room_number, p.voice_provisioning = 0, 10, True
+    p.voice_creation_name = "한 판"
+    transport.channels[60] = Mock(spec=discord.CategoryChannel)
+
+    async def checkpoint(attempted=True):
+        p.voice_create_started = 123 if attempted else 0
+
+    async def create(*args, **kwargs):
+        raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions")
+
+    transport.create_voice_channel = create
+    with pytest.raises(discord.Forbidden):
+        await api.ensure_voice(p, before_create=checkpoint)
+    assert p.voice_create_started == 123
+
+
+async def test_audit_proven_room_already_deleted_does_not_block_party_cleanup(context):
+    api, transport, p = context
+    p.voice_id, p.room_number, p.voice_provisioning = 0, 10, True
+    p.voice_creation_name, p.voice_create_started = "한 판", 123
+
+    async def audit_logs(**kwargs):
+        yield SimpleNamespace(target=SimpleNamespace(id=100), user=SimpleNamespace(id=999),
+                              reason=f"게임 모집 {p.id}")
+
+    transport.audit_logs = audit_logs
+    await api.delete_voice(p)
+
+
+@pytest.mark.parametrize("failure", ["disconnect", "checkpoint"])
+async def test_named_create_preflight_failure_resets_intent_that_was_never_posted(context, failure):
+    api, transport, p = context
+    p.voice_id, p.room_number, p.voice_provisioning = 0, 10, True
+    p.voice_creation_name = "한 판"
+    transport.channels[60] = Mock(spec=discord.CategoryChannel)
+    checkpoints = []
+
+    async def checkpoint(attempted=True):
+        p.voice_create_started = 123 if attempted else 0
+        checkpoints.append(attempted)
+        if attempted:
+            if failure == "checkpoint":
+                raise OSError("checkpoint failed")
+            transport.bot.gateway_epoch += 1
+
+    with pytest.raises((DomainError, OSError)):
+        await api.ensure_voice(p, before_create=checkpoint)
+    assert p.voice_create_started == 0
+    assert checkpoints == [True, False]

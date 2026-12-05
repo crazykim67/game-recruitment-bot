@@ -3,7 +3,7 @@ import logging
 import time
 import uuid
 
-from .domain import DomainError, Party, edit, join, leave, recipients, reminder_time, wait
+from .domain import DomainError, Party, edit, join, leave, recipients, reminder_time, voice_title, wait
 from .store import Store
 
 LOG = logging.getLogger(__name__)
@@ -80,12 +80,26 @@ class Service:
         if not self.api.ready:
             return
         if not p.voice_id:
+            if not p.voice_provisioning:
+                p.voice_creation_name = voice_title(p)
             p.voice_provisioning = True
             await self.persist(p)
-            p.voice_id = await self.api.ensure_voice(p)
-            p.card_dirty = True
-            await self.persist(p)
+            provision = asyncio.create_task(self._assign_voice(p))
+            try:
+                await asyncio.shield(provision)
+            except asyncio.CancelledError:
+                await provision  # Keep an accepted create's exact ID before releasing the lock.
+                raise
         await self._rename_voice(p)
+
+    async def _assign_voice(self, p):
+        async def before_create(attempted=True):
+            p.voice_create_started = time.time() if attempted else 0
+            await self.persist(p)
+
+        p.voice_id = await self.api.ensure_voice(p, before_create=before_create)
+        p.card_dirty = True
+        await self.persist(p)
 
     async def _finish_create(self, p, now):
         await self.persist(p)
@@ -98,7 +112,7 @@ class Service:
             await self.persist(p)
         p.status, p.card_dirty = "open", True
         await self.persist(p)
-        await self._refresh(p)
+        await self._refresh(p, now)
 
     async def membership(self, party_id, user_id, action, now=None):
         now = time.time() if now is None else now
@@ -120,7 +134,7 @@ class Service:
                 raise DomainError("알 수 없는 참가 동작입니다.")
             p.card_dirty = True
             await self.persist(p)
-            await self._refresh(p)
+            await self._refresh(p, now)
             if p.status != "open":
                 raise DomainError("모집 글이 삭제되어 파티를 종료했습니다.")
             moved = False
@@ -140,7 +154,7 @@ class Service:
             await self.persist(p)
             if p.voice_id:
                 await self._rename_voice(p)
-            await self._refresh(p)
+            await self._refresh(p, now)
             if p.status != "open":
                 raise DomainError("모집 글이 삭제되어 파티를 종료했습니다.")
             return p
@@ -217,7 +231,8 @@ class Service:
                     LOG.warning("알림 DM 정리 상태 저장 재시도: %s", type(error).__name__)
             await asyncio.sleep(0)
 
-    async def _refresh(self, p):
+    async def _refresh(self, p, now=None):
+        now = time.time() if now is None else now
         try:
             await self.api.refresh_card(p)
         except CardDeleted:
@@ -229,6 +244,7 @@ class Service:
             LOG.warning("모집 카드 갱신 재시도 예정: %s", type(error).__name__)
             return
         p.card_dirty = False
+        p.card_time_started = now >= p.start_at
         await self.persist(p)
 
     async def _rename_voice(self, p):
@@ -408,11 +424,15 @@ class Service:
             p.room_number = self.store.allocate_room_number()
             p.card_dirty = True
             await self.persist(p)
+        if p.card_dirty or (now >= p.start_at and not p.card_time_started):
+            await self._refresh(p, now)
+            if p.status != "open":
+                return None
         if not p.voice_id:
             if now >= p.start_at - 1800:
                 await self._ensure_voice(p)
             if p.card_dirty:
-                await self._refresh(p)
+                await self._refresh(p, now)
             return p
         if not await self.api.voice_exists(p):
             p.status = "closing"
@@ -435,6 +455,6 @@ class Service:
                 else:
                     await self._finish_close(p)
                 return None
-        if p.card_dirty:
-            await self._refresh(p)
+        if p.card_dirty or (now >= p.start_at and not p.card_time_started):
+            await self._refresh(p, now)
         return p

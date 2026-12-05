@@ -24,14 +24,19 @@ def names(users):
     return text
 
 
-def build_card(p: Party):
+def build_card(p: Party, now=None):
+    now = time.time() if now is None else now
     embed = discord.Embed(title=f"🎮 {safe(p.game)} · 같이 놀 사람!", color=PARTY_COLOR,
                           description=f"**{safe(p.notes)}**" if p.notes.strip() else "편하게 들어와요. 한 판 같이 놀아요!",
                           url=f"https://discord.com/channels/{p.guild_id}/{p.voice_id or p.text_id}?party={p.id}")
     embed.set_author(name="모여라, 게임 친구들 🎈")
-    embed.add_field(name="🗓️ 우리 약속", value=f"<t:{int(p.start_at)}:F>\n<t:{int(p.start_at)}:R>", inline=False)
+    appointment = f"<t:{int(p.start_at)}:F>"
+    if now < p.start_at:
+        appointment += f"\n<t:{int(p.start_at)}:R>"
+    embed.add_field(name="🗓️ 우리 약속", value=appointment, inline=False)
     embed.add_field(name="🧸 방장", value=f"<@{p.owner_id}>", inline=True)
-    embed.add_field(name="🍰 모이는 중", value=f"**{len(p.participants)} / {p.capacity or '제한 없음'}명**", inline=True)
+    capacity = f"{len(p.participants)} / {p.capacity}명" if p.capacity is not None else "제한없음"
+    embed.add_field(name="🍰 모이는 중", value=f"**{capacity}**", inline=True)
     voice = f"<#{p.voice_id}>" if p.voice_id else "시작 30분 전에 열려요!"
     embed.add_field(name="🎧 우리 아지트", value=voice, inline=True)
     embed.add_field(name="🐾 함께하는 친구", value=names(p.participants), inline=True)
@@ -80,6 +85,11 @@ async def clear_source(source):
 
 def allowed_guild(bot, interaction):
     return interaction.guild_id == bot.settings.guild_id and interaction.guild is not None
+
+
+def is_manager(interaction):
+    permissions = getattr(interaction, "permissions", None)
+    return bool(getattr(permissions, "manage_guild", False) or getattr(permissions, "administrator", False))
 
 
 async def report_error(interaction, error):
@@ -237,11 +247,12 @@ class PartyView(SafeView):
             await interaction.response.send_modal(RecruitmentModal(self.bot, p.owner_id, p.game, p))
             return
         if action == "delete":
-            if interaction.user.id != p.owner_id:
-                raise DomainError("작성자만 삭제할 수 있습니다.")
+            if interaction.user.id != p.owner_id and not is_manager(interaction):
+                raise DomainError("작성자 또는 서버 관리자만 삭제할 수 있습니다.")
             await interaction.response.send_message("모집 글과 전용 음성방을 삭제하고 예약 알림을 취소할까요? "
                                                    "방에 사람이 있으면 연결이 끊어집니다.",
-                                                   view=DeleteView(self.bot, p.id, p.owner_id, source=interaction),
+                                                   view=DeleteView(self.bot, p.id, p.owner_id, source=interaction,
+                                                                   requester_id=interaction.user.id),
                                                    ephemeral=True, delete_after=60)
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -273,10 +284,11 @@ class PartyView(SafeView):
 
 
 class DeleteView(SafeView):
-    def __init__(self, bot, party_id, owner_id, source=None):
+    def __init__(self, bot, party_id, owner_id, source=None, requester_id=None):
         super().__init__(bot, timeout=60)
         self.party_id, self.owner_id = party_id, owner_id
         self.source = source
+        self.requester_id = owner_id if requester_id is None else requester_id
         self.handled = False
 
     async def on_timeout(self):
@@ -284,8 +296,10 @@ class DeleteView(SafeView):
 
     @discord.ui.button(label="삭제 확인", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction, button):
-        if interaction.user.id != self.owner_id:
-            raise DomainError("작성자만 삭제할 수 있습니다.")
+        if interaction.user.id != self.requester_id:
+            raise DomainError("본인이 연 삭제 확인창에서만 처리할 수 있습니다.")
+        if interaction.user.id != self.owner_id and not is_manager(interaction):
+            raise DomainError("작성자 또는 서버 관리자만 삭제할 수 있습니다.")
         if self.handled:
             await reply(interaction, "이미 처리 중인 요청입니다.")
             return
@@ -293,7 +307,8 @@ class DeleteView(SafeView):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await clear_source(self.source)
         try:
-            p = await self.bot.service.close(self.party_id, interaction.user.id)
+            p = await self.bot.service.close(self.party_id, interaction.user.id,
+                                             administrator=is_manager(interaction))
             await reply(interaction, "모집을 종료했습니다." if p.status == "closed" else
                         "모집을 종료했습니다. 권한 또는 연결 문제로 남은 자원 삭제를 재시도하고 있습니다.")
         finally:
@@ -301,8 +316,8 @@ class DeleteView(SafeView):
 
     @discord.ui.button(label="취소", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction, button):
-        if interaction.user.id != self.owner_id:
-            raise DomainError("작성자만 취소할 수 있습니다.")
+        if interaction.user.id != self.requester_id:
+            raise DomainError("본인이 연 삭제 확인창에서만 취소할 수 있습니다.")
         if self.handled:
             await reply(interaction, "이미 처리 중인 요청입니다.")
             return

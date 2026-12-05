@@ -215,7 +215,7 @@ async def test_confirming_delete_closes_dialog_before_waiting_for_party_cleanup(
     async def remove():
         order.append("dialog_removed")
 
-    async def close(party_id, actor_id):
+    async def close(party_id, actor_id, **kwargs):
         order.append("party_closed")
         return SimpleNamespace(status="closed")
 
@@ -254,3 +254,66 @@ async def test_canceling_delete_removes_dialog_without_closing_party_or_sending_
     await view.children[1].callback(interaction)
     assert events == ["ack", "dialog_removed"]
     assert view.is_finished()
+
+
+@pytest.mark.parametrize("permission", ["manage_guild", "administrator"])
+async def test_manager_can_open_and_confirm_someone_elses_delete_dialog(permission):
+    p, sent, closed = party(), [], []
+
+    async def send(text, **kwargs):
+        sent.append(kwargs)
+
+    async def defer(**kwargs):
+        pass
+
+    async def remove():
+        pass
+
+    async def close(party_id, actor_id, **kwargs):
+        closed.append((party_id, actor_id, kwargs))
+        return SimpleNamespace(status="closed")
+
+    async def notice(*args, **kwargs):
+        async def delete(**kwargs):
+            pass
+        return SimpleNamespace(delete=delete)
+
+    interaction = SimpleNamespace(user=SimpleNamespace(id=99), permissions=SimpleNamespace(**{permission: True}),
+                                  response=SimpleNamespace(send_message=send, defer=defer, is_done=lambda: True),
+                                  followup=SimpleNamespace(send=notice), delete_original_response=remove)
+    bot = SimpleNamespace(service=SimpleNamespace(get_open=lambda _: p, close=close))
+    await PartyView(bot, p.id).action(interaction, "delete")
+    await sent[0]["view"].children[0].callback(interaction)
+    assert closed == [(p.id, 99, {"administrator": True})]
+
+
+async def test_ordinary_member_cannot_open_someone_elses_delete_dialog():
+    p = party()
+    interaction = SimpleNamespace(user=SimpleNamespace(id=99), permissions=SimpleNamespace(manage_guild=False))
+    with pytest.raises(ValueError):
+        await PartyView(SimpleNamespace(service=SimpleNamespace(get_open=lambda _: p)), p.id).action(interaction, "delete")
+
+
+async def test_revoked_manager_cannot_confirm_and_another_manager_cannot_use_their_dialog():
+    view = DeleteView(SimpleNamespace(), "p1", 10, requester_id=99)
+    for actor, can_manage in [(99, False), (88, True)]:
+        interaction = SimpleNamespace(user=SimpleNamespace(id=actor),
+                                      permissions=SimpleNamespace(manage_guild=can_manage))
+        with pytest.raises(ValueError):
+            await view.children[0].callback(interaction)
+        assert not view.handled
+
+
+@pytest.mark.parametrize("offset,relative", [(-1, True), (0, False), (1, False)])
+def test_card_relative_countdown_exists_only_before_start(offset, relative):
+    p = party()
+    values = [f["value"] for f in build_card(p, now=p.start_at + offset).to_dict()["fields"]]
+    assert any(f"<t:{int(p.start_at)}:F>" in value for value in values)
+    assert any(f"<t:{int(p.start_at)}:R>" in value for value in values) is relative
+
+
+def test_unlimited_capacity_displays_only_unlimited_without_count_or_person_suffix():
+    p = party()
+    p.capacity = None
+    field = next(f for f in build_card(p).to_dict()["fields"] if f["name"] == "🍰 모이는 중")
+    assert field["value"] == "**제한없음**"
