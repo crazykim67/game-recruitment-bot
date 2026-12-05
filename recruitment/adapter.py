@@ -1,3 +1,4 @@
+import logging
 import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
@@ -8,10 +9,13 @@ from .domain import DomainError
 from .service import CardDeleted, DeliveryBlocked, DeliveryRetry
 from .ui import SAFE_MENTIONS, PartyView, build_card, build_dm
 
+LOG = logging.getLogger(__name__)
+
 
 class DiscordAdapter:
     def __init__(self, bot):
         self.bot = bot
+        self._logged_channel_fallback = False
 
     @property
     def ready(self):
@@ -92,6 +96,23 @@ class DiscordAdapter:
         except discord.NotFound:
             return False
 
+    async def fetch_voice_channels(self):
+        guild = self.guild()
+        try:
+            return await guild.fetch_channels()
+        except discord.InvalidData as error:
+            # discord.py 2.7.1 aborts the entire REST list on an unknown channel
+            # type (e.g. Server Home). Parse only voice payloads from the same
+            # fresh endpoint, retaining lost-POST recovery and epoch checks.
+            # This compatibility path uses the pinned library's HTTP/state API.
+            payloads = await guild._state.http.get_all_guild_channels(guild.id)
+            channels = [discord.VoiceChannel(state=guild._state, guild=guild, data=data)
+                        for data in payloads if data["type"] == discord.ChannelType.voice.value]
+            if not self._logged_channel_fallback:
+                LOG.warning("채널 형식 호환 처리 적용: %s", error)
+                self._logged_channel_fallback = True
+            return channels
+
     async def ensure_voice(self, p):
         epoch = self.bot.gateway_epoch
         self.assert_fresh(epoch)
@@ -99,7 +120,7 @@ class DiscordAdapter:
         category = guild.get_channel(p.category_id)
         if not isinstance(category, discord.CategoryChannel):
             raise DomainError("음성방 카테고리가 없습니다. 관리자가 /모집설정을 다시 실행해야 합니다.")
-        channels = await guild.fetch_channels()
+        channels = await self.fetch_voice_channels()
         self.assert_fresh(epoch)
         matches = self.matching_voices(p, channels)
         if not matches:
@@ -108,7 +129,7 @@ class DiscordAdapter:
                                                        reason=f"게임 모집 {p.id}")
             # The HTTP client may retry an ambiguous POST. Reconcile all tagged
             # rooms without deleting one that somebody may already have entered.
-            channels = await guild.fetch_channels()
+            channels = await self.fetch_voice_channels()
             self.assert_fresh(epoch)
             matches = self.matching_voices(p, channels) or [created]
         matches.sort(key=lambda c: c.id)
@@ -166,7 +187,7 @@ class DiscordAdapter:
     async def delete_voice(self, p):
         epoch = self.bot.gateway_epoch
         self.assert_fresh(epoch)
-        channels = await self.guild().fetch_channels()
+        channels = await self.fetch_voice_channels()
         self.assert_fresh(epoch)
         matches = self.matching_voices(p, channels)
         for channel in matches:

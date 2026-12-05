@@ -1,4 +1,4 @@
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import discord
@@ -308,3 +308,64 @@ async def test_refresh_of_deleted_known_card_signals_closure_instead_of_recreati
     with pytest.raises(service_module.CardDeleted):
         await api.refresh_card(p)
     assert p.message_id == 200 and transport.messages == {}
+
+
+def with_unknown_channel_type(transport, voice_names):
+    # Exercise the installed library's real parser, which aborts the whole list
+    # on a Server Home or another channel type it does not yet understand.
+    payloads = [{"id": "900", "type": 20, "name": "server-home"}]
+    payloads.extend({"id": str(channel_id), "type": 2, "name": name,
+                     "position": 0, "parent_id": "60", "bitrate": 64000,
+                     "user_limit": 0, "permission_overwrites": []}
+                    for channel_id, name in voice_names.items())
+    deleted = []
+
+    async def get_all(guild_id):
+        return payloads
+
+    async def delete_channel(channel_id, **kwargs):
+        deleted.append(channel_id)
+
+    transport.id = 1
+    transport._voice_states = {}
+    transport._state = SimpleNamespace(http=SimpleNamespace(get_all_guild_channels=get_all,
+                                                            delete_channel=delete_channel))
+    transport.bot.http = transport._state.http
+    transport.fetch_channels = MethodType(discord.Guild.fetch_channels, transport)
+    return deleted
+
+
+async def test_unknown_server_channel_type_cannot_block_recruitment_cleanup(context):
+    api, transport, p = context
+    p.close_reason, p.extra_voice_ids = "manual", [101]
+    deleted = with_unknown_channel_type(transport, {100: "party", 101: "party", 102: "unrelated"})
+    await api.delete_voice(p)
+    assert deleted == [100, 101]
+
+
+async def test_unknown_channel_type_does_not_hide_recoverable_voice_posts(context):
+    api, transport, p = context
+    p.voice_id, p.room_number, p.voice_provisioning = 0, 10, True
+    category = Mock(spec=discord.CategoryChannel)
+    transport.channels[60] = category
+    deleted = with_unknown_channel_type(transport, {100: api.creation_voice_name(p),
+                                                   101: api.creation_voice_name(p), 102: "unrelated"})
+    assert await api.ensure_voice(p) == 100
+    assert p.extra_voice_ids == [101]
+    assert deleted == []
+
+
+async def test_unknown_channel_fallback_still_refuses_cleanup_after_disconnect(context):
+    api, transport, p = context
+    p.close_reason = "manual"
+    deleted = with_unknown_channel_type(transport, {100: "party"})
+    get_all = transport._state.http.get_all_guild_channels
+
+    async def disconnect_during_fetch(guild_id):
+        transport.bot.gateway_epoch += 1
+        return await get_all(guild_id)
+
+    transport._state.http.get_all_guild_channels = disconnect_during_fetch
+    with pytest.raises(DomainError):
+        await api.delete_voice(p)
+    assert deleted == []
