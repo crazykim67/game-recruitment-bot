@@ -23,7 +23,7 @@
 - [x] 일반 메시지 내용 읽기나 음성 송수신은 사용하지 않는다. 설정 명령은 서버 관리 권한으로 제한한다.
 
 ## Task 4 — Actions와 설치 안내·검증
-- [x] run-bot.yml: 수동 실행과 매시 17분 예약, concurrency 단일 실행·대기 하나, 최대 360분 중 봇 자체 330분 실행 후 종료·상태 저장. 예약 실행은 기본 브랜치에만 적용한다.
+- [x] run-bot.yml: 수동 실행과 15분 간격 예약(매시 7·22·37·52분), concurrency 단일 실행·대기 하나, 최대 360분 중 봇 자체 330분 실행 후 종료·상태 저장. 예약 실행은 기본 브랜치에만 적용하며 지연·누락 가능성이 있다.
 - [x] 초기에는 workflow_dispatch만 허용하고, 사용자가 Repository Variable ENABLE_SCHEDULE=true를 설정할 때 예약 실행을 활성화한다. 불필요한 무인 장기 실행을 설치 전 시작하지 않는다.
 - [x] Tests workflow와 한국어 README·환경 예제·키 생성 스크립트를 만든다. private repo의 무료 실행량 한계와 public repo에도 적용되는 Actions 이용 조건·60일 비활성 예약 중단을 문서화한다.
 - [x] 전체 pytest, Python compile, lint, 워크플로 YAML 검증, 독립 코드 검토 후 ZIP을 제공한다. 실제 토큰·GitHub 쓰기 권한이 없어 실제 봇 실행·push·배포는 하지 않는다.
