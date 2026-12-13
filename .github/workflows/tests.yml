@@ -23,4 +23,12 @@ jobs:
       - run: python -m pip install -r requirements-dev.txt
       - run: python -m ruff check .
       - run: python -m pytest -q
-      - run: python -m compileall -q recruitment run_bot.py state_sync.py generate_key.py
+      - run: python -m compileall -q recruitment run_bot.py run_continuous.py state_sync.py generate_key.py
+      - name: Build continuous host image
+        run: docker build --tag recruitment-host-check .
+      - name: Verify image starts in inactive preparation mode
+        run: docker run --rm recruitment-host-check
+      - name: Report container startup memory (not a live usage forecast)
+        run: >-
+          docker run --rm --entrypoint python recruitment-host-check -c
+          "import resource, run_continuous; print('startup_peak_rss_mb', round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1))"

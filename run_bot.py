@@ -18,8 +18,8 @@ ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger("recruitment.runner")
 
 
-async def run(settings):
-    store = Store(ROOT / state_sync.STATE_FILE)
+async def run(settings, *, data_dir=None, continuous=False):
+    store = Store((Path(data_dir) if data_dir is not None else ROOT) / state_sync.STATE_FILE)
     bot = RecruitBot(settings, store)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -32,10 +32,12 @@ async def run(settings):
         session = asyncio.create_task(bot.start(settings.token), name="discord-session")
         stopped = asyncio.create_task(stop.wait(), name="shutdown-request")
         try:
-            done, _ = await asyncio.wait({session, stopped}, timeout=settings.run_minutes * 60,
+            done, _ = await asyncio.wait({session, stopped}, timeout=None if continuous else settings.run_minutes * 60,
                                          return_when=asyncio.FIRST_COMPLETED)
             if session in done:
                 session.result()
+                if continuous and not stop.is_set():
+                    raise RuntimeError("예상하지 못한 Discord 연결 종료; 호스트의 오류 재시작이 필요합니다.")
             LOG.info("실행 시간 종료 또는 종료 요청; 상태 저장 후 연결을 닫습니다.")
         finally:
             stopped.cancel()

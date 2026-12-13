@@ -8,8 +8,11 @@ from .domain import Party
 SCHEMA_VERSION = "1"
 
 
-def validate_database(path):
-    with closing(sqlite3.connect(f"{Path(path).as_uri()}?mode=ro", uri=True)) as db:
+def validate_database(path, *, recover=False):
+    # Recovery is opt-in under the host lock. mode=rw still refuses to create
+    # a missing database, while allowing SQLite to roll back a hot journal.
+    mode = "rw" if recover else "ro"
+    with closing(sqlite3.connect(f"{Path(path).as_uri()}?mode={mode}", uri=True)) as db:
         if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise ValueError("상태 DB가 손상되었습니다. 초기화하지 않고 중단합니다.")
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
