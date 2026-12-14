@@ -26,11 +26,15 @@ Files: actions_handoff.py, tests/test_actions_handoff.py, .github/workflows/run-
 - [x] RED tests: seven tests failed before actions_handoff.py existed, covering no successor, existing successor, transient error, accepted-but-lost dispatch response, fatal permission error and sanitized CLI failure.
 - [x] GREEN minimal dispatch/retry helper and workflow gating/permissions/inputs.
 - [x] Lint, full tests (150 passed), actionlint and independent review (no blocking findings).
-- [ ] Deploy authorized main fix; run an actual two-minute bot session and observe the automatic normal successor with preserved state.
-- [ ] Update the deliverable and report observed transition, without claiming zero platform downtime.
+- [x] Deploy authorized main fix; run an actual two-minute bot session and observe the automatic normal successor with preserved state.
+- [x] Update delivered source and ZIP; CRC, Python syntax and YAML checks passed. Report the observed transition without claiming zero platform downtime.
 
 ## Ledger
 
 - Railway migration draft PR #1 closed at user's request; branch retained without activation.
 - Repository ENABLE_SCHEDULE is true. Restored the old bounded bot while preparing this change.
 - GitHub official GITHUB_TOKEN documentation confirms workflow_dispatch creates runs; no PAT is required. The normal workflow_run nesting cap is not used.
+- Implementation deployed to main: aa40b109cd0e55de75313abba9baaf8701e2591f. GitHub Tests run 49246177471 succeeded, including all 150 tests.
+- Live parent run 49246243108 used BOT_RUN_MINUTES=2; Discord state synchronization succeeded at 17:40:18 KST. Normal timeout at 17:42:15, final encrypted save succeeded, and direct successor request was accepted at 17:42:17 on 2026-12-14.
+- Automatic child run 49246666777 was created at 17:42:17 KST by github-actions[bot], with no further manual dispatch. Restore/setup succeeded; its bounded bot step remained in progress at 17:46:50 KST, beyond the two-minute verification duration. Automatic input forces the normal 330-minute session.
+- Existing encrypted state remained readable with two saved parties, zero open parties and all five setup/configuration keys preserved before and after handoff.
