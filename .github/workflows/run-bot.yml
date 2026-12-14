@@ -7,6 +7,17 @@ on:
         description: 'Register or refresh Discord slash commands'
         type: boolean
         default: true
+      automatic_run:
+        description: 'Automatic successor (leave off for manual runs)'
+        type: boolean
+        default: false
+      session_minutes:
+        description: '330 for normal use; 2 for a handoff verification session'
+        type: choice
+        default: '330'
+        options:
+          - '330'
+          - '2'
   schedule:
     # More trigger opportunities if GitHub delays or drops a scheduled event.
     # Scheduling is best-effort; this does not guarantee uninterrupted uptime.
@@ -14,8 +25,9 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
-# A waiting scheduled run takes over when the bounded current run finishes.
+# A waiting run takes over after the current run and its final checkpoint finish.
 # Do not set cancel-in-progress:true: that can interrupt a state checkpoint.
 concurrency:
   group: game-recruitment-bot
@@ -24,7 +36,7 @@ concurrency:
 jobs:
   run:
     if: >-
-      github.event_name == 'workflow_dispatch' || vars.ENABLE_SCHEDULE == 'true'
+      (github.event_name == 'workflow_dispatch' && !inputs.automatic_run) || vars.ENABLE_SCHEDULE == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
@@ -48,7 +60,7 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Check Python syntax
-        run: python -m compileall -q recruitment run_bot.py state_sync.py
+        run: python -m compileall -q recruitment run_bot.py state_sync.py actions_handoff.py
 
       - name: Restore encrypted recruitment state
         id: restore
@@ -59,10 +71,18 @@ jobs:
         env:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           DISCORD_GUILD_ID: ${{ secrets.DISCORD_GUILD_ID }}
-          BOT_RUN_MINUTES: '330'
+          BOT_RUN_MINUTES: ${{ github.event_name == 'workflow_dispatch' && !inputs.automatic_run && inputs.session_minutes || '330' }}
           SYNC_COMMANDS: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_commands && 'true' || 'false' }}
         run: python run_bot.py
 
       - name: Save encrypted state even if the session failed
+        id: save
         if: ${{ always() && steps.restore.outcome == 'success' && steps.bot.outcome != 'skipped' }}
         run: python state_sync.py save
+
+      - name: Connect the next bounded bot session
+        if: ${{ success() && vars.ENABLE_SCHEDULE == 'true' && steps.bot.outcome == 'success' && steps.save.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOT_HANDOFF_REF: ${{ github.event.repository.default_branch }}
+        run: python actions_handoff.py

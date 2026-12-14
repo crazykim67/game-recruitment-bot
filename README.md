@@ -24,7 +24,9 @@
 
 기존 `apex-news-bot`은 10분마다 짧게 실행해 뉴스를 확인하고 종료합니다. 이 봇은 버튼과 음성 입퇴장을 받아야 하므로 Gateway에 연결된 상태로 실행합니다.
 
-제공한 워크플로는 수동 실행과 **15분 간격의 예약(매시 7·22·37·52분)**을 사용합니다. 예약이 한 번 누락되어도 다음 실행 후보를 만들 기회를 늘리는 설정이며, 15분 이내 복구나 무중단 실행을 보장하지는 않습니다. 한 번의 봇 세션은 최대 **330분(5시간 30분)**이며, 기다리는 다음 실행이 있으면 현재 실행이 끝난 후 이어받습니다. 같은 봇을 동시에 실행하지 않도록 concurrency를 설정했습니다. 자동 재귀 dispatch나 여러 계정·저장소를 사용하는 구성은 없습니다.
+한 번의 봇 세션은 최대 **330분(5시간 30분)**입니다. 정상 종료와 마지막 암호화 상태 저장이 모두 성공하면, 대기 중인 다음 실행이 있는지 확인하고 없을 때 `workflow_dispatch`로 다음 세션을 직접 요청합니다. 저장소에 기본 제공되는 `GITHUB_TOKEN`과 `actions: write` 권한을 사용하므로 별도 토큰은 필요 없습니다. 같은 봇을 동시에 실행하지 않도록 concurrency를 설정했습니다.
+
+**15분 간격의 예약(매시 7·22·37·52분)**도 복구 수단으로 유지합니다. 예약 누락만으로 정상 세션 뒤의 후속 실행이 사라지지 않도록 직접 연결하며, 로그인·상태 저장 실패나 취소에는 직접 연결을 진행하지 않습니다. API의 일시 오류는 최대 네 번 재시도하고, 권한 오류는 작업 실패로 표시합니다.
 
 **GitHub Actions는 무중단 24시간 봇 호스팅을 보장하지 않습니다.** 다음 실행 시작·설치·로그인과 예약 지연 사이에는 오프라인 구간이 생길 수 있습니다. 그동안 버튼이 응답하지 않거나 DM이 늦을 수 있습니다. 공개 저장소의 예약 실행은 저장소 활동이 60일간 없으면 자동 중단될 수 있습니다.
 
@@ -35,6 +37,7 @@
 - [Actions 실행 제한](https://docs.github.com/en/actions/reference/limits)
 - [예약 실행 지연·비활성화](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
 - [동시 실행과 대기 규칙](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+- [기본 토큰의 workflow_dispatch 실행 허용](https://docs.github.com/en/actions/concepts/security/github_token)
 - [Actions 이용 조건](https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features#actions)
 
 ## 1. 새 GitHub 저장소 만들기
@@ -123,7 +126,9 @@ python generate_key.py
 | --- | --- |
 | `ENABLE_SCHEDULE` | `true` |
 
-이제 기본 브랜치에 있는 15분 간격 예약이 실행 후보를 만듭니다. 다음 실행이 `Pending`이고 현재 실행이 진행 중인 것은 정상입니다. 예약 시각은 UTC 기준이지만 한국 시간에서도 매시 7·22·37·52분입니다. 실행 종료 후 후속 실행이 없다면 Actions에서 수동 실행으로 복구할 수 있습니다. GitHub의 예약 지연·누락은 이 설정만으로 막을 수 없습니다.
+이제 정상 세션의 마지막 단계가 다음 실행을 직접 연결하며, 기본 브랜치의 15분 간격 예약도 실행 후보를 만듭니다. 다음 실행이 `Pending`이고 현재 실행이 진행 중인 것은 정상입니다. 예약 시각은 UTC 기준이지만 한국 시간에서도 매시 7·22·37·52분입니다. 후속 연결 실패 시 Actions의 `Connect the next bounded bot session` 단계에서 오류를 확인할 수 있습니다.
+
+자동 실행에는 `automatic_run=true`가 전달되며, 이 실행도 시작할 때 `ENABLE_SCHEDULE`을 확인합니다. 일반 수동 실행에서는 `automatic_run`을 끄고 `session_minutes=330`을 사용하세요. `session_minutes=2`는 실제 자동 인계 검증용입니다. 이 짧은 실행이 끝나도 자동 후속 세션은 정상값 330분으로 실행됩니다.
 
 자동 실행을 끄려면 `ENABLE_SCHEDULE`을 `false`로 바꾸고, 현재 실행과 대기 실행도 Actions에서 취소하세요. 토큰을 Reset하면 즉시 봇 접근을 차단할 수 있습니다.
 

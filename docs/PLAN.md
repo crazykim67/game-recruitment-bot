@@ -2,7 +2,7 @@
 
 현재 요청(2026-12-04): Cloudflare 계획 대신 사용자의 apex-news-bot과 같은 GitHub Actions 방식을 사용한다. 게임 모집·임시 음성방·전원 퇴장 정리·한국 시각 예약·시작 30분 전과 시작 시각 DM 요구사항은 유지한다.
 
-구성: Python 3.12+, discord.py Gateway, SQLite, Fernet 암호화 GitHub 상태 브랜치. 앱 전체를 단일 Actions concurrency group으로 제한한다. GitHub 제공 러너를 사용하는 예약 반복 실행이므로 무중단 24시간과 영구 무료 운영을 보장하지 않는다. 자체 반복 dispatch나 계정·저장소를 번갈아 쓰는 방식은 만들지 않는다.
+구성: Python 3.12+, discord.py Gateway, SQLite, Fernet 암호화 GitHub 상태 브랜치. 앱 전체를 단일 Actions concurrency group으로 제한한다. 2026-12-14 요청에 따라 정상 종료·최종 저장 후 후속 세션을 workflow_dispatch로 직접 연결하며, 예약은 복구 수단으로 유지한다. GitHub의 무중단 가용성이나 영구 무료 운영을 보장하지 않는다. 계정·저장소를 번갈아 쓰지 않는다.
 
 ## Task 1 — 도메인·저장·암호화 상태
 - [x] 한국 날짜 검증, 정원·중복 참가·대기 승격·수정 권한·알림 대상·재시작 복구 테스트를 먼저 작성하고 실패를 확인한다.
@@ -24,6 +24,7 @@
 
 ## Task 4 — Actions와 설치 안내·검증
 - [x] run-bot.yml: 수동 실행과 15분 간격 예약(매시 7·22·37·52분), concurrency 단일 실행·대기 하나, 최대 360분 중 봇 자체 330분 실행 후 종료·상태 저장. 예약 실행은 기본 브랜치에만 적용하며 지연·누락 가능성이 있다.
+- [x] 정상 종료와 최종 상태 저장이 성공하면 기본 GITHUB_TOKEN(actions:write)으로 후속 세션을 직접 요청한다. 기존 대기 실행을 유지하고 일시 오류만 제한 재시도한다. 자동 후속 실행도 ENABLE_SCHEDULE을 따르며 실패·취소 후에는 직접 반복하지 않는다.
 - [x] 초기에는 workflow_dispatch만 허용하고, 사용자가 Repository Variable ENABLE_SCHEDULE=true를 설정할 때 예약 실행을 활성화한다. 불필요한 무인 장기 실행을 설치 전 시작하지 않는다.
 - [x] Tests workflow와 한국어 README·환경 예제·키 생성 스크립트를 만든다. private repo의 무료 실행량 한계와 public repo에도 적용되는 Actions 이용 조건·60일 비활성 예약 중단을 문서화한다.
 - [x] 전체 pytest, Python compile, lint, 워크플로 YAML 검증, 독립 코드 검토 후 ZIP을 제공한다. 실제 토큰·GitHub 쓰기 권한이 없어 실제 봇 실행·push·배포는 하지 않는다.
